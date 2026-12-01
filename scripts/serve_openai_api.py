@@ -25,6 +25,15 @@ warnings.filterwarnings('ignore')
 
 app = FastAPI()
 MODEL_NAME = "minimind-tpu-instruct"
+DEFAULT_SYSTEM_PROMPT = "You are Indu, a helpful multilingual AI assistant developed by IndusNeural."
+
+
+def _with_default_system(messages):
+    if not DEFAULT_SYSTEM_PROMPT:
+        return messages
+    if messages and isinstance(messages[0], dict) and messages[0].get("role") == "system":
+        return messages
+    return [{"role": "system", "content": DEFAULT_SYSTEM_PROMPT}] + list(messages)
 
 
 def init_model(args):
@@ -218,10 +227,11 @@ def list_models():
 @app.post("/v1/chat/completions")
 def chat_completions(request: ChatRequest):
     try:
+        messages = _with_default_system(request.messages)
         if request.stream:
             return StreamingResponse(
                 (f"data: {chunk}\n\n" for chunk in generate_stream_response(
-                    messages=request.messages,
+                    messages=messages,
                     temperature=request.temperature,
                     top_p=request.top_p,
                     max_tokens=request.max_tokens,
@@ -232,7 +242,7 @@ def chat_completions(request: ChatRequest):
             )
         else:
             new_prompt = tokenizer.apply_chat_template(
-                request.messages,
+                messages,
                 tokenize=False,
                 add_generation_prompt=True,
                 tools=request.tools or None,
@@ -281,6 +291,7 @@ if __name__ == "__main__":
     parser.add_argument('--save_dir', default='out', type=str, help="模型权重目录")
     parser.add_argument('--weight', default='dpo', type=str, help="权重名称前缀（pretrain, full_sft, dpo, minimind_tpu_instruct）")
     parser.add_argument('--model_name', default='minimind-tpu-instruct', type=str, help="OpenAI /v1/models 暴露的模型名称")
+    parser.add_argument('--default_system_prompt', default='You are Indu, a helpful multilingual AI assistant developed by IndusNeural.', type=str, help="无system消息时自动注入的默认系统提示词（留空关闭）")
     parser.add_argument('--lora_weight', default='None', type=str, help="LoRA权重名称（None表示不使用，可选：lora_identity, lora_medical）")
     parser.add_argument('--lora_rank', default=16, type=int, help="LoRA rank，需与训练时一致（默认16）")
     parser.add_argument('--max_seq_len', default=8192, type=int, help="最大序列长度")
@@ -290,5 +301,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
     device = args.device
     MODEL_NAME = args.model_name
+    DEFAULT_SYSTEM_PROMPT = args.default_system_prompt
     model, tokenizer = init_model(args)
     uvicorn.run(app, host="0.0.0.0", port=args.port)

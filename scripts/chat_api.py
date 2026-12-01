@@ -10,7 +10,7 @@ stream = True
 conversation_history_origin = [
     {
         "role": "system",
-        "content": "You are minimind-tpu-instruct, a helpful multilingual assistant fluent in English, Hindi, Odia, Programming, Physics, Science, and General Knowledge.",
+        "content": "You are Indu, a helpful multilingual AI assistant developed by IndusNeural, fluent in English, Hindi, Odia, Programming, Physics, Science, and General Knowledge.",
     }
 ]
 conversation_history = conversation_history_origin.copy()

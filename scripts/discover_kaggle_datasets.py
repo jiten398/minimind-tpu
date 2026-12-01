@@ -128,6 +128,7 @@ def main():
     parser = argparse.ArgumentParser(description="Auto-scan Kaggle /kaggle/input datasets and emit balanced mix JSONs")
     parser.add_argument("--input_dir", type=str, default="/kaggle/input", help="Kaggle数据集挂载目录")
     parser.add_argument("--out_dir", type=str, default="../configs", help="输出 mix JSON 目录")
+    parser.add_argument("--no_identity", action="store_true", help="Do not auto-append dataset/identity_indu*.jsonl")
     args = parser.parse_args()
 
     if not os.path.isdir(args.input_dir):
@@ -148,6 +149,27 @@ def main():
     os.makedirs(args.out_dir, exist_ok=True)
     pretrain_manifest, sft_manifest = build_manifests(entries)
     dpo_manifest = build_dpo_manifest(entries)
+
+    if not args.no_identity:
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        id_sft = os.path.join(repo_root, "dataset", "identity_indu.jsonl")
+        id_dpo = os.path.join(repo_root, "dataset", "identity_indu_dpo.jsonl")
+        if sft_manifest["sources"] and os.path.exists(id_sft):
+            sft_manifest["sources"].insert(0, {
+                "name": "indu_identity",
+                "path": os.path.relpath(id_sft, os.path.abspath(args.out_dir)).replace("\\", "/"),
+                "domain": "identity",
+                "weight": 0.04,
+                "repeat": True,
+            })
+        if dpo_manifest["sources"] and os.path.exists(id_dpo):
+            dpo_manifest["sources"].insert(0, {
+                "name": "indu_identity_dpo",
+                "path": os.path.relpath(id_dpo, os.path.abspath(args.out_dir)).replace("\\", "/"),
+                "domain": "identity",
+                "weight": 0.08,
+                "repeat": True,
+            })
 
     pre_path = os.path.join(args.out_dir, "discovered_pretrain_mix.json")
     sft_path = os.path.join(args.out_dir, "discovered_sft_mix.json")

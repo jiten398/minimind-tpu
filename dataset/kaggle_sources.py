@@ -417,11 +417,32 @@ def iter_normalized_source(
                 yield {"text": text, "_source": source.get("name", source["path"])}
 
 
+def _resolve_manifest_source_path(raw_path: str, manifest_dir: str) -> str:
+    """Resolve relative local dataset paths against the manifest directory so CWD does not matter."""
+    if not raw_path or os.path.exists(raw_path) or glob.glob(raw_path, recursive=True):
+        return raw_path
+    for base_dir in (manifest_dir, os.path.dirname(manifest_dir)):
+        candidate = os.path.normpath(os.path.join(base_dir, raw_path))
+        if os.path.exists(candidate) or glob.glob(candidate, recursive=True):
+            return candidate
+    return raw_path
+
+
 def load_mix_manifest(mix_path: str) -> Dict[str, Any]:
-    with open(mix_path, "r", encoding="utf-8") as f:
+    abs_mix = os.path.abspath(mix_path)
+    manifest_dir = os.path.dirname(abs_mix)
+    with open(abs_mix, "r", encoding="utf-8") as f:
         cfg = json.load(f)
     if not isinstance(cfg, dict) or not cfg.get("sources"):
         raise ValueError(f"Mix manifest {mix_path} must be a JSON object with a non-empty 'sources' list.")
+    resolved_sources = []
+    for src in cfg["sources"]:
+        src_copy = dict(src)
+        if src_copy.get("path"):
+            src_copy["path"] = _resolve_manifest_source_path(src_copy["path"], manifest_dir)
+        resolved_sources.append(src_copy)
+    cfg = dict(cfg)
+    cfg["sources"] = resolved_sources
     return cfg
 
 

@@ -1,14 +1,21 @@
 {
   "repeat_exhausted": true,
-  "notes": "Multilingual Instruct SFT mix for MiniMind-TPU-Instruct covering English chat, Hindi, Odia, Python programming, Physics, and Science/GK. Combine with local /kaggle/input/ datasets via scripts/discover_kaggle_datasets.py.",
+  "notes": "Multilingual Instruct SFT mix for Indu (minimind-tpu-instruct, developed by IndusNeural) covering identity, English chat, Hindi, Odia, Python programming, Physics, and Science/GK. Combine with /kaggle/input/ datasets via scripts/discover_kaggle_datasets.py.",
   "sources": [
+    {
+      "name": "indu_identity",
+      "path": "../dataset/identity_indu.jsonl",
+      "domain": "identity",
+      "weight": 0.04,
+      "repeat": true
+    },
     {
       "name": "en_smoltalk_chat",
       "path": "HuggingFaceTB/smoltalk",
       "hf_config": "all",
       "hf_split": "train",
       "domain": "en",
-      "weight": 0.30,
+      "weight": 0.29,
       "repeat": true
     },
     {
@@ -16,7 +23,7 @@
       "path": "FreedomIntelligence/alpaca-gpt4-hindi",
       "hf_split": "train",
       "domain": "hi",
-      "weight": 0.20,
+      "weight": 0.19,
       "repeat": true
     },
     {
@@ -24,7 +31,7 @@
       "path": "OdiaGenAI/Odia_Alpaca_instructions_52k",
       "hf_split": "train",
       "domain": "or",
-      "weight": 0.15,
+      "weight": 0.14,
       "repeat": true
     },
     {
@@ -41,7 +48,7 @@
       "hf_split": "train",
       "user_field": "message_1",
       "assistant_field": "message_2",
-      "prefix": "You are a knowledgeable Physics and Science assistant. Explain concepts and derivations clearly.",
+      "prefix": "You are Indu, a knowledgeable Physics and Science assistant developed by IndusNeural. Explain concepts and derivations clearly.",
       "domain": "science_gk",
       "weight": 0.10,
       "repeat": true
@@ -51,7 +58,7 @@
       "path": "allenai/sciq",
       "hf_split": "train",
       "domain": "science_gk",
-      "weight": 0.10,
+      "weight": 0.09,
       "repeat": true
     }
   ]

@@ -1,13 +1,20 @@
 {
   "repeat_exhausted": true,
-  "notes": "Preference alignment (DPO) mix for MiniMind-TPU-Instruct to align helpfulness, truthfulness, reasoning, and instruction following after SFT.",
+  "notes": "Preference alignment (DPO) mix for Indu (minimind-tpu-instruct, developed by IndusNeural) to align identity, helpfulness, truthfulness, reasoning, and instruction following after SFT.",
   "sources": [
+    {
+      "name": "indu_identity_dpo",
+      "path": "../dataset/identity_indu_dpo.jsonl",
+      "domain": "identity",
+      "weight": 0.08,
+      "repeat": true
+    },
     {
       "name": "ultrafeedback_binarized",
       "path": "HuggingFaceH4/ultrafeedback_binarized",
       "hf_split": "train_prefs",
       "domain": "en",
-      "weight": 0.65,
+      "weight": 0.60,
       "repeat": true
     },
     {
@@ -15,7 +22,7 @@
       "path": "Intel/orca_dpo_pairs",
       "hf_split": "train",
       "domain": "science_gk",
-      "weight": 0.35,
+      "weight": 0.32,
       "repeat": true
     }
   ]

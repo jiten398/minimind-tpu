@@ -29,11 +29,11 @@
 
 ## Overview
 
-This repository extends [MiniMind](https://github.com/jingyaogong/minimind) into a production-ready **TPU-native training and alignment stack** designed to train **`minimind-tpu-instruct`** (~**1.07B** parameters with a 32k multilingual vocabulary, or **1.02B** at 6.4k) from scratch on **Kaggle Free TPU `v5e-8`** (`8` chips, `128 GiB` total HBM, BF16).
+This repository extends [MiniMind](https://github.com/jingyaogong/minimind) into a production-ready **TPU-native training and alignment stack** designed to train **`minimind-tpu-instruct`** (assistant identity: **Indu**, developed by **IndusNeural**; ~**1.07B** parameters with a 32k multilingual vocabulary, or **1.02B** at 6.4k) from scratch on **Kaggle Free TPU `v5e-8`** (`8` chips, `128 GiB` total HBM, BF16).
 
 ### Key Capabilities Added
 
-- **Full `minimind-tpu-instruct` Lifecycle**: Unified pipeline across **Tokenizer Training -> Base Pretraining (`pretrain`) -> Instruction SFT (`sft`) -> Preference Alignment (`dpo`) -> Hugging Face Bundle Export -> OpenAI API Serving**.
+- **Full `minimind-tpu-instruct` Lifecycle**: Unified pipeline across **Tokenizer Training -> Base Pretraining (`pretrain`) -> Instruction SFT (`sft`) -> Preference Alignment (`dpo`) -> Hugging Face Bundle Export -> OpenAI API Serving**, with built-in multilingual **Indu / IndusNeural** identity datasets ([dataset/identity_indu.jsonl](./dataset/identity_indu.jsonl), [dataset/identity_indu_dpo.jsonl](./dataset/identity_indu_dpo.jsonl)).
 - **Multilingual & STEM Focus**: Configured mixes and schema normalizers covering **English conversation**, **Hindi (Devanagari)**, **Odia**, **Python programming**, **Physics**, **Science**, and **General Knowledge (GK)**, plus automatic discovery for any attached `/kaggle/input/*` datasets.
 - **Zero-Sync Static XLA Execution ([model/model_minimind.py](./model/model_minimind.py))**:
   - Eliminated host-device synchronization bottlenecks (`torch.all`, `.nonzero()`, dynamic branching) in attention and MoE routing.
@@ -110,8 +110,8 @@ This classifies each source by script/domain (`en`, `hi`, `or`, `code`, `science
 
 Preconfigured streaming Hugging Face mixes are also included out of the box:
 - **Pretrain mix** ([configs/kaggle_multilingual_mix.json](./configs/kaggle_multilingual_mix.json)): `HuggingFaceFW/fineweb-edu`, `wikimedia/wikipedia` (`en`, `hi`, `or`), `ai4bharat/IndicCorpV2` (`hin_Deva`, `ory_Orya`), `Nan-Do/code-search-net-python`, `allenai/sciq`.
-- **Instruct SFT mix** ([configs/kaggle_sft_mix.json](./configs/kaggle_sft_mix.json)): `HuggingFaceTB/smoltalk`, `FreedomIntelligence/alpaca-gpt4-hindi`, `OdiaGenAI/Odia_Alpaca_instructions_52k`, `iamtarun/python_code_instructions_18k_alpaca`, `camel-ai/physics`, `allenai/sciq`.
-- **DPO preference mix** ([configs/kaggle_dpo_mix.json](./configs/kaggle_dpo_mix.json)): `HuggingFaceH4/ultrafeedback_binarized` (`train_prefs`), `Intel/orca_dpo_pairs`.
+- **Instruct SFT mix** ([configs/kaggle_sft_mix.json](./configs/kaggle_sft_mix.json)): `dataset/identity_indu.jsonl`, `HuggingFaceTB/smoltalk`, `FreedomIntelligence/alpaca-gpt4-hindi`, `OdiaGenAI/Odia_Alpaca_instructions_52k`, `iamtarun/python_code_instructions_18k_alpaca`, `camel-ai/physics`, `allenai/sciq`.
+- **DPO preference mix** ([configs/kaggle_dpo_mix.json](./configs/kaggle_dpo_mix.json)): `dataset/identity_indu_dpo.jsonl`, `HuggingFaceH4/ultrafeedback_binarized` (`train_prefs`), `Intel/orca_dpo_pairs`.
 
 ### Step 2: Train the 32,000-Vocab Multilingual Tokenizer
 
@@ -233,7 +233,7 @@ tokenizer = AutoTokenizer.from_pretrained(model_dir)
 model = AutoModelForCausalLM.from_pretrained(model_dir, torch_dtype=torch.bfloat16, device_map="auto")
 
 messages = [
-    {"role": "system", "content": "You are minimind-tpu-instruct, a helpful multilingual AI assistant."},
+    {"role": "system", "content": "You are Indu, a helpful multilingual AI assistant developed by IndusNeural."},
     {"role": "user", "content": "Explain Newton's second law and write a Python example calculating force."},
 ]
 prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
@@ -287,6 +287,8 @@ minimind/
 │   ├── kaggle_sft_mix.json            # Multilingual instruction SFT mix
 │   └── kaggle_dpo_mix.json            # DPO preference alignment mix
 ├── dataset/
+│   ├── identity_indu.jsonl            # Multilingual SFT identity pairs (Indu / IndusNeural)
+│   ├── identity_indu_dpo.jsonl        # DPO preference pairs reinforcing Indu identity
 │   ├── kaggle_sources.py              # Multi-format ingestion + SFT/DPO/text normalizers
 │   ├── lm_dataset.py                  # Packed, memmap, and streaming SFT/Pretrain/DPO datasets
 │   └── packing_utils.py               # Best-fit packer + reset position_ids/segment_ids + memmap I/O

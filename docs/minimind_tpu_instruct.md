@@ -1,8 +1,8 @@
-# Building `minimind-tpu-instruct` (End-to-End Guide)
+# Building `minimind-tpu-instruct` (Indu by IndusNeural)
 
-**`minimind-tpu-instruct`** is a **1B-class (`1b-tpu`) multilingual instruction-tuned & preference-aligned** chat model trained from scratch on **Kaggle Free TPU `v5e-8`** (`8` chips, `128 GiB` HBM) via **PyTorch/XLA SPMD + FSDPv2**.
+**`minimind-tpu-instruct`** (assistant identity: **Indu**, developed by **IndusNeural**) is a **1B-class (`1b-tpu`) multilingual instruction-tuned & preference-aligned** chat model trained from scratch on **Kaggle Free TPU `v5e-8`** (`8` chips, `128 GiB` HBM) via **PyTorch/XLA SPMD + FSDPv2**.
 
-It covers **English conversation**, **Hindi (हिन्दी)**, **Odia (ଓଡ଼ିଆ)**, **Python programming**, **Physics**, **Science**, and **General Knowledge**.
+It covers **English conversation**, **Hindi (हिन्दी)**, **Odia (ଓଡ଼ିଆ)**, **Python programming**, **Physics**, **Science**, and **General Knowledge**, and includes built-in identity datasets (`dataset/identity_indu.jsonl` and `dataset/identity_indu_dpo.jsonl`).
 
 ---
 

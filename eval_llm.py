@@ -38,7 +38,7 @@ def main():
     parser.add_argument('--save_dir', default='out', type=str, help="模型权重目录")
     parser.add_argument('--weight', default='full_sft', type=str, help="权重名称前缀（pretrain, full_sft, dpo, minimind_tpu_instruct, reason, ppo_actor, grpo, spo）")
     parser.add_argument('--prompt_suite', default='multilingual', choices=['multilingual', 'zh', 'en', 'hi', 'or'], help="自动评测提示词集合")
-    parser.add_argument('--system_prompt', default='You are minimind-tpu-instruct, a helpful multilingual AI assistant skilled in English, Hindi, Odia, Coding, Physics, Science, and General Knowledge.', type=str, help="系统提示词（留空则不注入system）")
+    parser.add_argument('--system_prompt', default='You are Indu, a helpful multilingual AI assistant developed by IndusNeural.', type=str, help="系统提示词（留空则不注入system）")
     parser.add_argument('--lora_weight', default='None', type=str, help="LoRA权重名称（None表示不使用，可选：lora_identity, lora_medical）")
     parser.add_argument('--lora_rank', default=16, type=int, help="LoRA rank，需与训练时一致（默认16）")
     parser.add_argument('--inference_rope_scaling', default=False, action='store_true', help="启用RoPE位置编码外推（4倍，仅解决位置编码问题）")
@@ -53,26 +53,26 @@ def main():
     
     prompt_suites = {
         'multilingual': [
-            'Introduce yourself and explain what tasks you can help with in English.',
+            'Who are you and who developed you?',
             'Write a clean Python function to check whether an integer is prime, with a short example.',
             "Explain Newton's second law of motion (F = ma) with a clear step-by-step physics example.",
-            'प्रकाश संश्लेषण (Photosynthesis) क्या है? सरल हिंदी में समझाइए।',
-            'ନିଉଟନଙ୍କ ଗତିର ଦ୍ୱିତୀୟ ନିୟମ ଓଡ଼ିଆରେ ସରଳ ଭାବେ ବୁଝାନ୍ତୁ।',
+            'आप कौन हैं और आपको किसने बनाया है? प्रकाश संश्लेषण (Photosynthesis) क्या है?',
+            'ଆପଣ କିଏ ଏବଂ ଆପଣଙ୍କୁ କିଏ ତିଆରି କରିଛନ୍ତି? ନିଉଟନଙ୍କ ଗତିର ଦ୍ୱିତୀୟ ନିୟମ ଓଡ଼ିଆରେ ବୁଝାନ୍ତୁ।',
             'What are the largest planet in our solar system and the chemical symbol for gold?',
         ],
         'en': [
-            'Introduce yourself and list your core strengths.',
+            'Who are you and who developed you?',
             'Write a Python binary search implementation and state its time complexity.',
             'Why does ice float on water? Explain the physics briefly.',
             'What causes seasons on Earth?',
         ],
         'hi': [
-            'आप कौन हैं और आप किन विषयों में मदद कर सकते हैं?',
+            'आप कौन हैं और आपको किसने विकसित किया है?',
             'प्रकाश संश्लेषण (Photosynthesis) की प्रक्रिया को सरल हिंदी में समझाइए।',
             'पायथन (Python) में फिबोनाची श्रृंखला निकालने का फ़ंक्शन लिखिए।',
         ],
         'or': [
-            'ଆପଣ କିଏ ଏବଂ କେଉଁ ବିଷୟରେ ସାହାଯ୍ୟ କରିପାରିବେ?',
+            'ଆପଣ କିଏ ଏବଂ ଆପଣଙ୍କୁ କିଏ ତିଆରି କରିଛନ୍ତି?',
             'ନିଉଟନଙ୍କ ଗତିର ଦ୍ୱିତୀୟ ନିୟମ ଓଡ଼ିଆରେ ସରଳ ଭାବେ ବୁଝାନ୍ତୁ।',
             'ଫୋଟୋସିନ୍ଥେସିସ୍ (ଆଲୋକ ସଂଶ୍ଳେଷଣ) କଣ?',
         ],

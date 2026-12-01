@@ -62,7 +62,7 @@ tags:
 
 # {model_name}
 
-`{model_name}` is a **{param_count_b:.2f}B**-parameter multilingual instruction-tuned language model trained from scratch on **Kaggle TPU v5e-8** (`Pretrain -> SFT -> DPO`) using PyTorch/XLA SPMD + FSDPv2.
+`{model_name}` (**Indu**, developed by **IndusNeural**) is a **{param_count_b:.2f}B**-parameter multilingual instruction-tuned language model trained from scratch on **Kaggle TPU v5e-8** (`Pretrain -> SFT -> DPO`) using PyTorch/XLA SPMD + FSDPv2.
 
 - **Capabilities**: English conversation, Hindi, Odia, Python/programming, Physics, Science, and General Knowledge
 - **Architecture**: Qwen3-compatible GQA/SwiGLU/RoPE (`vocab_size={vocab_size}`, `max_position_embeddings={max_pos_emb}`)
@@ -79,8 +79,8 @@ tokenizer = AutoTokenizer.from_pretrained(model_id)
 model = AutoModelForCausalLM.from_pretrained(model_id, torch_dtype=torch.bfloat16, device_map="auto")
 
 messages = [
-    {{"role": "system", "content": "You are {model_name}, a helpful multilingual AI assistant."}},
-    {{"role": "user", "content": "Explain Newton's second law with a short Python simulation."}},
+    {{"role": "system", "content": "You are Indu, a helpful multilingual AI assistant developed by IndusNeural."}},
+    {{"role": "user", "content": "Who are you, and can you explain Newton's second law with a short Python simulation?"}},
 ]
 prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
 inputs = tokenizer(prompt, return_tensors="pt").to(model.device)

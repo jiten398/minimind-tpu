@@ -211,3 +211,37 @@ class TestKaggleMultiFormatSources(unittest.TestCase):
             nb = json.load(f)
         self.assertEqual(nb["nbformat"], 4)
         self.assertGreaterEqual(len(nb["cells"]), 6)
+
+    def test_indu_identity_datasets_mix_resolution_and_prompts(self):
+        from dataset.kaggle_sources import iter_normalized_source
+
+        sft_id_path = os.path.join(ROOT_DIR, "dataset", "identity_indu.jsonl")
+        dpo_id_path = os.path.join(ROOT_DIR, "dataset", "identity_indu_dpo.jsonl")
+
+        sft_rows = list(iter_normalized_source({"name": "id_sft", "path": sft_id_path}, target_stage="sft"))
+        self.assertGreaterEqual(len(sft_rows), 50)
+        for row in sft_rows:
+            assistant_text = " ".join(m["content"] for m in row["conversations"] if m["role"] == "assistant")
+            self.assertIn("Indu", assistant_text)
+            self.assertIn("IndusNeural", assistant_text)
+
+        dpo_rows = list(iter_normalized_source({"name": "id_dpo", "path": dpo_id_path}, target_stage="dpo"))
+        self.assertGreaterEqual(len(dpo_rows), 20)
+        for row in dpo_rows:
+            chosen_text = " ".join(m["content"] for m in row["chosen"] if m["role"] == "assistant")
+            rejected_text = " ".join(m["content"] for m in row["rejected"] if m["role"] == "assistant")
+            self.assertIn("Indu", chosen_text)
+            self.assertIn("IndusNeural", chosen_text)
+            self.assertNotEqual(chosen_text, rejected_text)
+
+        # Verify load_mix_manifest resolves ../dataset/identity_indu*.jsonl cleanly regardless of CWD
+        sft_manifest = load_mix_manifest(os.path.join(ROOT_DIR, "configs", "kaggle_sft_mix.json"))
+        self.assertTrue(os.path.exists(sft_manifest["sources"][0]["path"]))
+        dpo_manifest = load_mix_manifest(os.path.join(ROOT_DIR, "configs", "kaggle_dpo_mix.json"))
+        self.assertTrue(os.path.exists(dpo_manifest["sources"][0]["path"]))
+
+        # Verify lm_dataset SYSTEM_PROMPTS use Indu / IndusNeural instead of MiniMind
+        with open(os.path.join(ROOT_DIR, "dataset", "lm_dataset.py"), "r", encoding="utf-8") as f:
+            lm_src = f.read()
+        self.assertIn("You are Indu, a helpful and knowledgeable AI assistant developed by IndusNeural.", lm_src)
+        self.assertNotIn("You are minimind,", lm_src)
