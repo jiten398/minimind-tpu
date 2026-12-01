@@ -1,0 +1,13 @@
+# Kaggle TPU v5e-8 dependencies
+# Note: Kaggle TPU VMs already preinstall matching torch, torch_xla, and libtpu.
+# Install these without upgrading torch/torch_xla to avoid ABI mismatches:
+#   pip install --no-deps ... or pip install -r requirements-tpu.txt
+datasets>=3.6.0
+transformers>=4.57.6
+tokenizers>=0.20.0
+numpy>=1.26.4,<3
+pyarrow>=15.0.0
+einops>=0.8.1
+ujson>=5.1.0
+swanlab>=0.9.8
+tqdm>=4.66.0

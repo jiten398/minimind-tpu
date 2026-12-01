@@ -16,7 +16,74 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import Sampler
 from transformers import AutoTokenizer, AutoModel, AutoModelForSequenceClassification
-from model.model_minimind import MiniMindForCausalLM
+from model.model_minimind import MiniMindConfig, MiniMindForCausalLM, MODEL_PRESETS
+
+
+def _is_xla_device(device) -> bool:
+    if device is None:
+        return False
+    return str(device).lower().startswith("xla")
+
+
+def _xla_master_ordinate() -> bool:
+    try:
+        import torch_xla.core.xla_model as xm
+        return xm.is_master_ordinate()
+    except Exception:
+        return True
+
+
+def add_model_args(parser):
+    """Register shared MiniMind architecture and preset CLI flags."""
+    parser.add_argument("--preset", type=str, default=None, choices=sorted(MODEL_PRESETS.keys()),
+                        help="可选模型预设（如 64m, 198m-moe, 1b-tpu）")
+    parser.add_argument('--hidden_size', default=768, type=int, help="隐藏层维度")
+    parser.add_argument('--num_hidden_layers', default=8, type=int, help="隐藏层数量")
+    parser.add_argument('--num_attention_heads', default=None, type=int, help="注意力Q头数（默认沿用预设或8）")
+    parser.add_argument('--num_key_value_heads', default=None, type=int, help="注意力KV头数（默认沿用预设或4）")
+    parser.add_argument('--intermediate_size', default=None, type=int, help="FFN中间层维度（默认沿用预设或ceil(H*pi/64)*64）")
+    parser.add_argument('--vocab_size', default=None, type=int, help="词表大小（未指定时在TPU训练器自动对齐tokenizer长度，默认6400）")
+    parser.add_argument('--use_moe', default=0, type=int, choices=[0, 1], help="是否使用MoE架构（0=否，1=是）")
+    parser.add_argument('--attn_implementation', default='auto', choices=['auto', 'pallas_flash', 'sdpa', 'eager'],
+                        help="注意力实现方式（TPU推荐auto或sdpa/pallas_flash）")
+
+
+def build_config_from_args(args) -> MiniMindConfig:
+    """Build MiniMindConfig from preset (if specified) plus explicit CLI overrides."""
+    overrides = {"attn_implementation": getattr(args, "attn_implementation", "auto")}
+    for field in ("num_attention_heads", "num_key_value_heads", "intermediate_size", "vocab_size"):
+        val = getattr(args, field, None)
+        if val is not None:
+            overrides[field] = val
+    if getattr(args, "preset", None):
+        if getattr(args, "use_moe", 0):
+            overrides["use_moe"] = True
+        return MiniMindConfig.from_preset(args.preset, **overrides)
+
+    return MiniMindConfig(
+        hidden_size=args.hidden_size,
+        num_hidden_layers=args.num_hidden_layers,
+        use_moe=bool(getattr(args, "use_moe", 0)),
+        **overrides,
+    )
+
+
+def estimate_flops_per_token(config: MiniMindConfig, seq_len: int = 2048) -> float:
+    """Approximate training FLOPs per token (forward + backward ≈ 6*N_active + attention)."""
+    h = config.hidden_size
+    l = config.num_hidden_layers
+    q_dim = config.num_attention_heads * config.head_dim
+    kv_dim = config.num_key_value_heads * config.head_dim
+    attn_params = l * (2 * h * q_dim + 2 * h * kv_dim)
+    ffn_hidden = config.moe_intermediate_size if config.use_moe else config.intermediate_size
+    active_experts = config.num_experts_per_tok if config.use_moe else 1
+    mlp_params = l * active_experts * (3 * h * ffn_hidden)
+    # Tied embedding / lm_head projection participates once in logits matmul.
+    lm_head_params = h * config.vocab_size
+    active_non_embed = attn_params + mlp_params + lm_head_params
+    attn_seq_flops = 12 * l * q_dim * seq_len
+    return float(6 * active_non_embed + attn_seq_flops)
+
 
 # ======== 模型参数量 ========
 def get_model_params(model, config):
@@ -34,17 +101,23 @@ def get_model_params(model, config):
 
 # ======== 主进程判断 ========
 def is_main_process():
-    return not dist.is_initialized() or dist.get_rank() == 0
+    if dist.is_initialized():
+        return dist.get_rank() == 0
+    return _xla_master_ordinate()
 
 
 # ======== 日志 ========
 def Logger(content):
     if is_main_process():
-        print(content)
+        print(content, flush=True)
 
 
 # ======== 混合精度类型 ========
 def resolve_dtype(dtype, device):
+    if _is_xla_device(device):
+        if dtype != "bfloat16":
+            Logger(f"TPU/XLA 环境推荐使用 bfloat16，已切换 {dtype} -> bfloat16")
+        return "bfloat16"
     if dtype != "bfloat16" or not torch.cuda.is_available() or torch.device(device).type != "cuda":
         return dtype
     if torch.cuda.is_bf16_supported(including_emulation=False):
@@ -79,10 +152,11 @@ def setup_seed(seed: int):
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
-    torch.cuda.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)
-    torch.backends.cudnn.deterministic = True
-    torch.backends.cudnn.benchmark = False
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed(seed)
+        torch.cuda.manual_seed_all(seed)
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
 
 
 # ======== 断点保存与续训 ========
@@ -128,7 +202,8 @@ def lm_checkpoint(lm_config, weight='full_sft', model=None, optimizer=None, epoc
         torch.save(resume_data, resume_tmp)
         os.replace(resume_tmp, resume_path)
         del state_dict, resume_data
-        torch.cuda.empty_cache()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
     else:  # 加载模式
         if os.path.exists(resume_path):
             ckp_data = torch.load(resume_path, map_location='cpu')
@@ -142,15 +217,29 @@ def lm_checkpoint(lm_config, weight='full_sft', model=None, optimizer=None, epoc
 
 
 # ======== 模型初始化 ========
-def init_model(lm_config, from_weight='pretrain', tokenizer_path='../model', save_dir='../out', device='cuda'):
+def init_model(lm_config, from_weight='pretrain', tokenizer_path='../model', save_dir='../out', device='cuda', torch_dtype=None):
     tokenizer = AutoTokenizer.from_pretrained(tokenizer_path)
-    model = MiniMindForCausalLM(lm_config)
+    if torch_dtype is not None:
+        prev_dtype = torch.get_default_dtype()
+        torch.set_default_dtype(torch_dtype)
+        try:
+            model = MiniMindForCausalLM(lm_config)
+        finally:
+            torch.set_default_dtype(prev_dtype)
+    else:
+        model = MiniMindForCausalLM(lm_config)
 
-    if from_weight!= 'none':
+    if from_weight != 'none':
         moe_suffix = '_moe' if lm_config.use_moe else ''
         weight_path = f'{save_dir}/{from_weight}_{lm_config.hidden_size}{moe_suffix}.pth'
-        weights = torch.load(weight_path, map_location=device)
+        load_loc = 'cpu' if _is_xla_device(device) else device
+        weights = torch.load(weight_path, map_location=load_loc)
         model.load_state_dict(weights, strict=False)
+        if torch_dtype is not None:
+            model = model.to(torch_dtype)
+
+    if lm_config.tie_word_embeddings and hasattr(model, "tie_weights"):
+        model.tie_weights()
 
     get_model_params(model, lm_config)
     Logger(f'Trainable Params: {sum(p.numel() for p in model.parameters() if p.requires_grad) / 1e6:.3f}M')
@@ -159,10 +248,11 @@ def init_model(lm_config, from_weight='pretrain', tokenizer_path='../model', sav
 
 # ======== 跳过批次采样器 ========
 class SkipBatchSampler(Sampler):
-    def __init__(self, sampler, batch_size, skip_batches=0):
+    def __init__(self, sampler, batch_size, skip_batches=0, drop_last=False):
         self.sampler = sampler
         self.batch_size = batch_size
         self.skip_batches = skip_batches
+        self.drop_last = drop_last
 
     def __iter__(self):
         batch = []
@@ -176,11 +266,14 @@ class SkipBatchSampler(Sampler):
                     continue
                 yield batch
                 batch = []
-        if len(batch) > 0 and skipped >= self.skip_batches:
+        if not self.drop_last and len(batch) > 0 and skipped >= self.skip_batches:
             yield batch
 
     def __len__(self):
-        total_batches = (len(self.sampler) + self.batch_size - 1) // self.batch_size
+        if self.drop_last:
+            total_batches = len(self.sampler) // self.batch_size
+        else:
+            total_batches = (len(self.sampler) + self.batch_size - 1) // self.batch_size
         return max(0, total_batches - self.skip_batches)
 
 

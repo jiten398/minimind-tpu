@@ -1,0 +1,151 @@
+"""Tests for multi-format Kaggle dataset ingestion, discovery, weighted mixing, and multilingual tokenizer training."""
+
+import csv
+import json
+import os
+import sys
+import tempfile
+import unittest
+
+from tokenizers import Tokenizer
+
+ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if ROOT_DIR not in sys.path:
+    sys.path.insert(0, ROOT_DIR)
+
+from dataset.kaggle_sources import (
+    detect_script_profile,
+    is_mix_manifest,
+    mix_sources_weighted,
+    normalize_row_to_conversations,
+    normalize_row_to_text,
+)
+from dataset.packing_utils import pack_token_stream
+from scripts.discover_kaggle_datasets import build_manifests, inspect_dataset_dir
+from trainer.train_tokenizer import train_tokenizer
+
+
+class TestKaggleMultiFormatSources(unittest.TestCase):
+    def test_schema_normalizers_across_kaggle_formats(self):
+        # 1. ShareGPT / conversational format
+        sharegpt_row = {"conversations": [{"from": "human", "value": "Hi"}, {"from": "gpt", "value": "Hello!"}]}
+        convs = normalize_row_to_conversations(sharegpt_row)
+        self.assertEqual(convs, [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello!"}])
+
+        # 2. SciQ / Science / Physics QA format with support + explanation
+        sciq_row = {
+            "question": "What force keeps planets in orbit?",
+            "support": "Classical mechanics.",
+            "correct_answer": "Gravity",
+            "explanation": "Gravitational attraction provides centripetal acceleration.",
+        }
+        sft_sciq = normalize_row_to_conversations(sciq_row)
+        self.assertIsNotNone(sft_sciq)
+        self.assertIn("Classical mechanics.", sft_sciq[0]["content"])
+        self.assertIn("Gravity", sft_sciq[1]["content"])
+        self.assertIn("Gravitational attraction", sft_sciq[1]["content"])
+
+        # 3. Pretrain text with title + body
+        article_row = {"title": "Newton's Laws", "article": "Every object persists in its state of rest."}
+        text = normalize_row_to_text(article_row)
+        self.assertTrue(text.startswith("Newton's Laws\n\nEvery object"))
+
+    def test_script_detection_en_hi_or_code(self):
+        self.assertEqual(detect_script_profile(["न्यूटन का गति का नियम ऊर्जा और संवेग को समझाता है।"])["language"], "hi")
+        self.assertEqual(detect_script_profile(["ନିଉଟନଙ୍କ ଗତିର ନିୟମ ବଳ ଓ ତ୍ୱରଣ ବିଷୟରେ ବୁଝାଏ।"])["language"], "or")
+        self.assertEqual(detect_script_profile(["def solve(x):\n    import math\n    return math.sqrt(x);"])["language"], "code")
+        self.assertEqual(detect_script_profile(["Thermodynamics studies heat, work, and entropy in physical systems."])["language"], "en")
+
+    def test_discovery_weighted_mix_and_multilingual_tokenizer_end_to_end(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            input_root = os.path.join(tmpdir, "kaggle_input")
+            en_dir = os.path.join(input_root, "english-chat-corpus")
+            hi_dir = os.path.join(input_root, "hindi-news-corpus")
+            or_dir = os.path.join(input_root, "odia-wikipedia-articles")
+            code_dir = os.path.join(input_root, "python-coding-questions")
+            phys_dir = os.path.join(input_root, "physics-science-gk")
+            for d in (en_dir, hi_dir, or_dir, code_dir, phys_dir):
+                os.makedirs(d, exist_ok=True)
+
+            # English JSONL chat
+            with open(os.path.join(en_dir, "chat.jsonl"), "w", encoding="utf-8") as f:
+                for i in range(15):
+                    f.write(json.dumps({"conversations": [
+                        {"role": "user", "content": f"How do I explain topic {i} clearly in English?"},
+                        {"role": "assistant", "content": f"Here is a clear English explanation of topic {i}."},
+                    ]}) + "\n")
+
+            # Hindi TXT corpus
+            with open(os.path.join(hi_dir, "hindi.txt"), "w", encoding="utf-8") as f:
+                for i in range(10):
+                    f.write(f"विज्ञान और सामान्य ज्ञान के अनुसार पृथ्वी सूर्य के चारों ओर घूमती है। अनुच्छेद {i}\n\n")
+
+            # Odia CSV corpus
+            with open(os.path.join(or_dir, "odia.csv"), "w", encoding="utf-8", newline="") as f:
+                w = csv.writer(f)
+                w.writerow(["title", "text"])
+                for i in range(10):
+                    w.writerow([f"ଓଡ଼ିଆ ବିଜ୍ଞାନ {i}", f"ନିଉଟନଙ୍କ ଗତିର ନିୟମ ଅନୁଯାୟୀ ବଳ ଓ ତ୍ୱରଣର ସମ୍ପର୍କ ଅତ୍ୟନ୍ତ ଗୁରୁତ୍ୱପୂର୍ଣ୍ଣ। ପାଠ {i}"])
+
+            # Python Code CSV (SFT + Pretrain)
+            with open(os.path.join(code_dir, "python.csv"), "w", encoding="utf-8", newline="") as f:
+                w = csv.writer(f)
+                w.writerow(["instruction", "output"])
+                for i in range(10):
+                    w.writerow([f"Write Python function f_{i}", f"def f_{i}(x):\n    return x * {i}"])
+
+            # Physics & GK JSON array
+            with open(os.path.join(phys_dir, "physics.json"), "w", encoding="utf-8") as f:
+                json.dump([
+                    {"question": f"What is Newton law {i}?", "answer": f"Law {i} relates force, mass, and acceleration."}
+                    for i in range(10)
+                ], f)
+
+            # 1. Auto-discover Kaggle directory
+            entries = [inspect_dataset_dir(os.path.join(input_root, d)) for d in sorted(os.listdir(input_root))]
+            entries = [e for e in entries if e is not None]
+            self.assertEqual({e["domain"] for e in entries}, {"en", "hi", "or", "code", "science_gk"})
+
+            pre_manifest, sft_manifest = build_manifests(entries)
+            self.assertEqual(len(pre_manifest["sources"]), 5)
+            self.assertEqual(len(sft_manifest["sources"]), 3)
+
+            pre_mix_path = os.path.join(tmpdir, "pretrain_mix.json")
+            with open(pre_mix_path, "w", encoding="utf-8") as f:
+                json.dump(pre_manifest, f)
+            self.assertTrue(is_mix_manifest(pre_mix_path))
+
+            # 2. Verify weighted mixing yields samples from all 5 domains
+            mixed = list(mix_sources_weighted(pre_manifest["sources"], target_stage="pretrain", seed=7, max_samples=120))
+            seen_sources = {m["_source"] for m in mixed}
+            self.assertEqual(len(seen_sources), 5)
+
+            # 3. Train a multilingual BPE tokenizer on the mix and verify lossless encode/decode
+            tok_dir = os.path.join(tmpdir, "tok_multi")
+            train_tokenizer(pre_mix_path, tok_dir, vocab_size=1024, max_lines=100)
+            tok = Tokenizer.from_file(os.path.join(tok_dir, "tokenizer.json"))
+            with open(os.path.join(tok_dir, "tokenizer_config.json"), "r", encoding="utf-8") as f:
+                tok_cfg = json.load(f)
+            self.assertIn("chat_template", tok_cfg)
+            self.assertIsNotNone(tok.token_to_id("<think>"))
+            self.assertIsNotNone(tok.token_to_id("<tool_call>"))
+
+            samples = [
+                "Here is a clear English explanation.",
+                "पृथ्वी सूर्य के चारों ओर घूमती है।",
+                "ନିଉଟନଙ୍କ ଗତିର ନିୟମ ଅନୁଯାୟୀ ବଳ ଓ ତ୍ୱରଣର ସମ୍ପର୍କ।",
+                "def f_1(x):\n    return x * 1",
+            ]
+            bos_id = tok.token_to_id("<|im_start|>")
+            eos_id = tok.token_to_id("<|im_end|>")
+            pad_id = tok.token_to_id("<|endoftext|>")
+            docs = []
+            for s in samples:
+                enc = tok.encode(s).ids
+                self.assertEqual(tok.decode(enc), s)
+                docs.append(([bos_id] + enc + [eos_id], [bos_id] + enc + [eos_id]))
+
+            # 4. Pack multilingual docs into static TPU-aligned blocks
+            blocks = list(pack_token_stream(docs, seq_len=128, pad_token_id=pad_id, vocab_size=tok.get_vocab_size()))
+            self.assertGreaterEqual(len(blocks), 1)
+            self.assertEqual(blocks[0][0].shape, (128,))

@@ -1,8 +1,39 @@
-import math, torch, torch.nn.functional as F
+import importlib.util
+import inspect
+import math
+import torch
+import torch.nn.functional as F
 from torch import nn
 from transformers.activations import ACT2FN
 from transformers import PreTrainedModel, GenerationMixin, PretrainedConfig
 from transformers.modeling_outputs import MoeCausalLMOutputWithPast
+
+try:
+    from torch_xla.experimental.custom_kernel import flash_attention as _xla_flash_attention
+    import torch_xla.distributed.spmd as _xla_spmd
+    _XLA_FLASH_PARAMS = set(inspect.signature(_xla_flash_attention).parameters)
+    _HAS_PALLAS_JAX = importlib.util.find_spec("jax") is not None
+except Exception:
+    _xla_flash_attention = None
+    _xla_spmd = None
+    _XLA_FLASH_PARAMS = set()
+    _HAS_PALLAS_JAX = False
+
+MODEL_PRESETS = {
+    "64m": {"hidden_size": 768, "num_hidden_layers": 8, "num_attention_heads": 8, "num_key_value_heads": 4, "use_moe": False},
+    "198m-moe": {"hidden_size": 768, "num_hidden_layers": 8, "num_attention_heads": 8, "num_key_value_heads": 4, "use_moe": True},
+    # All core matmul dims (2048, 1024, 6144, 6400) and head_dim (128) are multiples of 128 for TPU v5e MXUs.
+    "1b-tpu": {
+        "hidden_size": 2048,
+        "num_hidden_layers": 20,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "intermediate_size": 6144,
+        "use_moe": False,
+    },
+}
+MODEL_PRESETS["1b"] = MODEL_PRESETS["1b-tpu"]
 
 # 🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏
 #                                     MiniMind Config
@@ -19,6 +50,7 @@ class MiniMindConfig(PretrainedConfig):
         self.bos_token_id = kwargs.get("bos_token_id", 1)
         self.eos_token_id = kwargs.get("eos_token_id", 2)
         self.flash_attn = kwargs.get("flash_attn", True)
+        self.attn_implementation = kwargs.get("attn_implementation", "auto")
         self.num_attention_heads = kwargs.get("num_attention_heads", 8)
         self.num_key_value_heads = kwargs.get("num_key_value_heads", 4)
         self.head_dim = kwargs.get("head_dim", self.hidden_size // self.num_attention_heads)
@@ -43,6 +75,14 @@ class MiniMindConfig(PretrainedConfig):
         self.moe_intermediate_size = kwargs.get("moe_intermediate_size", self.intermediate_size)
         self.norm_topk_prob = kwargs.get("norm_topk_prob", True)
         self.router_aux_loss_coef = kwargs.get("router_aux_loss_coef", 5e-4)
+        self.static_moe = kwargs.get("static_moe", False)
+
+    @classmethod
+    def from_preset(cls, preset: str, **overrides):
+        if preset not in MODEL_PRESETS:
+            raise ValueError(f"Unknown preset '{preset}'. Available: {sorted(MODEL_PRESETS.keys())}")
+        params = {**MODEL_PRESETS[preset], **overrides}
+        return cls(**params)
 
 # 🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏
 #                                     MiniMind Model
@@ -79,8 +119,10 @@ def precompute_freqs_cis(dim: int, end: int = int(32 * 1024), rope_base: float =
 
 def apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1):
     def rotate_half(x): return torch.cat((-x[..., x.shape[-1] // 2:], x[..., : x.shape[-1] // 2]), dim=-1)
-    q_embed = ((q * cos.unsqueeze(unsqueeze_dim)) + (rotate_half(q) * sin.unsqueeze(unsqueeze_dim))).to(q.dtype)
-    k_embed = ((k * cos.unsqueeze(unsqueeze_dim)) + (rotate_half(k) * sin.unsqueeze(unsqueeze_dim))).to(k.dtype)
+    # 2D cos/sin [S, D] -> unsqueeze(1) -> [S, 1, D]; 3D packed cos/sin [B, S, D] -> unsqueeze(2) -> [B, S, 1, D]
+    dim = 2 if cos.ndim == 3 else unsqueeze_dim
+    q_embed = ((q * cos.unsqueeze(dim)) + (rotate_half(q) * sin.unsqueeze(dim))).to(q.dtype)
+    k_embed = ((k * cos.unsqueeze(dim)) + (rotate_half(k) * sin.unsqueeze(dim))).to(k.dtype)
     return q_embed, k_embed
 
 def repeat_kv(x: torch.Tensor, n_rep: int) -> torch.Tensor:
@@ -107,8 +149,43 @@ class Attention(nn.Module):
         self.resid_dropout = nn.Dropout(config.dropout)
         self.dropout = config.dropout
         self.flash = hasattr(torch.nn.functional, 'scaled_dot_product_attention') and config.flash_attn
+        self.attn_impl = getattr(config, "attn_implementation", "auto")
 
-    def forward(self, x, position_embeddings, past_key_value=None, use_cache=False, attention_mask=None):
+    def _can_use_pallas_flash(self, xq, seq_len, past_key_value, attention_mask):
+        if _xla_flash_attention is None or xq.device.type != "xla":
+            return False
+        if self.attn_impl not in ("auto", "pallas_flash"):
+            return False
+        if self.attn_impl == "auto" and not _HAS_PALLAS_JAX:
+            return False
+        return (
+            past_key_value is None
+            and attention_mask is None
+            and xq.dtype == torch.bfloat16
+            and (self.head_dim % 128 == 0)
+            and (seq_len % 128 == 0)
+            and (not self.training or self.dropout == 0.0)
+        )
+
+    def _build_sdpa_bias(self, xq, seq_len, attention_mask, segment_ids):
+        allowed = None
+        if self.is_causal:
+            allowed = torch.tril(torch.ones((seq_len, seq_len), dtype=torch.bool, device=xq.device)).unsqueeze(0).unsqueeze(0)
+        if segment_ids is not None:
+            seg = segment_ids.unsqueeze(-1) == segment_ids.unsqueeze(-2)
+            seg = seg & (segment_ids > 0).unsqueeze(-2)
+            seg = seg.unsqueeze(1)
+            allowed = seg if allowed is None else (allowed & seg)
+        if attention_mask is not None:
+            key_mask = attention_mask.bool().unsqueeze(1).unsqueeze(2)
+            allowed = key_mask if allowed is None else (allowed & key_mask)
+        if allowed is None:
+            return None
+        zero = xq.new_zeros(())
+        neg_inf = xq.new_full((), torch.finfo(xq.dtype).min)
+        return torch.where(allowed, zero, neg_inf)
+
+    def forward(self, x, position_embeddings, past_key_value=None, use_cache=False, attention_mask=None, segment_ids=None):
         bsz, seq_len, _ = x.shape
         xq, xk, xv = self.q_proj(x), self.k_proj(x), self.v_proj(x)
         xq = xq.view(bsz, seq_len, self.n_local_heads, self.head_dim)
@@ -122,12 +199,37 @@ class Attention(nn.Module):
             xv = torch.cat([past_key_value[1], xv], dim=1)
         past_kv = (xk, xv) if use_cache else None
         xq, xk, xv = (xq.transpose(1, 2), repeat_kv(xk, self.n_rep).transpose(1, 2), repeat_kv(xv, self.n_rep).transpose(1, 2))
-        if self.flash and (seq_len > 1) and (not self.is_causal or past_key_value is None) and (attention_mask is None or torch.all(attention_mask == 1)):
-            output = F.scaled_dot_product_attention(xq, xk, xv, dropout_p=self.dropout if self.training else 0.0, is_causal=self.is_causal)
+        dropout_p = self.dropout if self.training else 0.0
+
+        if self._can_use_pallas_flash(xq, seq_len, past_key_value, attention_mask):
+            seg = segment_ids.to(torch.int32) if segment_ids is not None else None
+            kwargs = {"causal": self.is_causal, "sm_scale": 1.0 / math.sqrt(self.head_dim)}
+            if seg is not None:
+                kwargs["q_segment_ids"] = seg
+                kwargs["kv_segment_ids"] = seg
+            if _xla_spmd is not None:
+                mesh = _xla_spmd.get_global_mesh()
+                if mesh is not None and "partition_spec" in _XLA_FLASH_PARAMS:
+                    fsdp_axis = "fsdp" if "fsdp" in getattr(mesh, "axis_names", ()) else None
+                    kwargs["partition_spec"] = (fsdp_axis, None, None, None)
+                    if "mesh" in _XLA_FLASH_PARAMS:
+                        kwargs["mesh"] = mesh
+            output = _xla_flash_attention(xq, xk, xv, **kwargs)
+        elif self.flash and self.attn_impl != "eager" and (seq_len > 1) and (not self.is_causal or past_key_value is None):
+            if attention_mask is None and segment_ids is None:
+                output = F.scaled_dot_product_attention(xq, xk, xv, dropout_p=dropout_p, is_causal=self.is_causal)
+            else:
+                attn_bias = self._build_sdpa_bias(xq, seq_len, attention_mask, segment_ids)
+                output = F.scaled_dot_product_attention(xq, xk, xv, attn_mask=attn_bias, dropout_p=dropout_p, is_causal=False)
         else:
             scores = (xq @ xk.transpose(-2, -1)).float() / math.sqrt(self.head_dim)
-            if self.is_causal: scores[:, :, :, -seq_len:] += torch.full((seq_len, seq_len), float("-inf"), device=scores.device).triu(1)
-            if attention_mask is not None: scores += (1.0 - attention_mask.to(scores.dtype).unsqueeze(1).unsqueeze(2)) * -1e9
+            if self.is_causal:
+                scores[:, :, :, -seq_len:] += torch.full((seq_len, seq_len), float("-inf"), device=scores.device).triu(1)
+            if segment_ids is not None:
+                seg = (segment_ids.unsqueeze(-1) == segment_ids.unsqueeze(-2)) & (segment_ids > 0).unsqueeze(-2)
+                scores = scores.masked_fill(~seg.unsqueeze(1), float("-inf"))
+            if attention_mask is not None:
+                scores += (1.0 - attention_mask.to(scores.dtype).unsqueeze(1).unsqueeze(2)) * -1e9
             output = self.attn_dropout(F.softmax(scores, dim=-1).type_as(xq)) @ xv
         output = output.transpose(1, 2).reshape(bsz, seq_len, -1)
         output = self.resid_dropout(self.o_proj(output))
@@ -164,15 +266,23 @@ class MOEFeedForward(nn.Module):
             else:
                 top1 = torch.topk(F.softmax(self.gate(x_flat.detach()), dim=-1), k=1, dim=-1, sorted=False)[0]
                 topk_weight = top1 - top1.detach() + 1.0 # k=1: 1.0 forward on purpose, gradient via straight-through
-        y = torch.zeros_like(x_flat)
-        for i, expert in enumerate(self.experts):
-            mask = (topk_idx == i)
-            if mask.any():
-                token_idx = mask.any(dim=-1).nonzero().flatten()
-                weight = topk_weight[mask].view(-1, 1)
-                y.index_add_(0, token_idx, (expert(x_flat[token_idx]) * weight).to(y.dtype))
-            elif self.training:
-                y[0, 0] += 0 * sum(p.sum() for p in expert.parameters())
+        if x_flat.device.type == "xla" or getattr(self.config, "static_moe", False):
+            # Static-shape dispatch avoids .nonzero() and host-sync mask.any() recompilations on XLA/TPU.
+            dispatch_weights = torch.zeros(x_flat.size(0), self.config.num_experts, device=x_flat.device, dtype=x_flat.dtype)
+            dispatch_weights.scatter_add_(1, topk_idx, topk_weight.to(x_flat.dtype))
+            y = torch.zeros_like(x_flat)
+            for i, expert in enumerate(self.experts):
+                y = y + expert(x_flat) * dispatch_weights[:, i:i + 1]
+        else:
+            y = torch.zeros_like(x_flat)
+            for i, expert in enumerate(self.experts):
+                mask = (topk_idx == i)
+                if mask.any():
+                    token_idx = mask.any(dim=-1).nonzero().flatten()
+                    weight = topk_weight[mask].view(-1, 1)
+                    y.index_add_(0, token_idx, (expert(x_flat[token_idx]) * weight).to(y.dtype))
+                elif self.training:
+                    y[0, 0] += 0 * sum(p.sum() for p in expert.parameters())
         if self.training and self.config.router_aux_loss_coef > 0:
             load = F.one_hot(topk_idx, self.config.num_experts).float().mean(0)
             self.aux_loss = (load * scores.mean(0)).sum() * self.config.num_experts * self.config.router_aux_loss_coef
@@ -188,13 +298,13 @@ class MiniMindBlock(nn.Module):
         self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.mlp = FeedForward(config) if not config.use_moe else MOEFeedForward(config)
 
-    def forward(self, hidden_states, position_embeddings, past_key_value=None, use_cache=False, attention_mask=None):
+    def forward(self, hidden_states, position_embeddings, past_key_value=None, use_cache=False, attention_mask=None, segment_ids=None):
         residual = hidden_states
         hidden_states, present_key_value = self.self_attn(
             self.input_layernorm(hidden_states), position_embeddings,
-            past_key_value, use_cache, attention_mask
+            past_key_value, use_cache, attention_mask, segment_ids=segment_ids
         )
-        hidden_states += residual
+        hidden_states = hidden_states + residual
         hidden_states = hidden_states + self.mlp(self.post_attention_layernorm(hidden_states))
         return hidden_states, present_key_value
 
@@ -211,17 +321,30 @@ class MiniMindModel(nn.Module):
         self.register_buffer("freqs_cos", freqs_cos, persistent=False)
         self.register_buffer("freqs_sin", freqs_sin, persistent=False)
 
-    def forward(self, input_ids, attention_mask=None, past_key_values=None, use_cache=False, **kwargs):
+    def reset_rope_buffers(self, device=None):
+        freqs_cos, freqs_sin = precompute_freqs_cis(
+            dim=self.config.head_dim,
+            end=self.config.max_position_embeddings,
+            rope_base=self.config.rope_theta,
+            rope_scaling=self.config.rope_scaling,
+        )
+        if device is not None:
+            freqs_cos, freqs_sin = freqs_cos.to(device), freqs_sin.to(device)
+        self.freqs_cos, self.freqs_sin = freqs_cos, freqs_sin
+
+    def forward(self, input_ids, attention_mask=None, past_key_values=None, use_cache=False, position_ids=None, segment_ids=None, **kwargs):
         batch_size, seq_length = input_ids.shape
         if hasattr(past_key_values, 'layers'): past_key_values = None
         past_key_values = past_key_values or [None] * len(self.layers)
         start_pos = past_key_values[0][0].shape[1] if past_key_values[0] is not None else 0
         hidden_states = self.dropout(self.embed_tokens(input_ids))
-        # Recompute RoPE buffers lost during meta-device init (transformers>=5.x)
-        if self.freqs_cos[0, 0] == 0:
-            freqs_cos, freqs_sin = precompute_freqs_cis(dim=self.config.head_dim, end=self.config.max_position_embeddings, rope_base=self.config.rope_theta, rope_scaling=self.config.rope_scaling)
-            self.freqs_cos, self.freqs_sin = freqs_cos.to(hidden_states.device), freqs_sin.to(hidden_states.device)
-        position_embeddings = (self.freqs_cos[start_pos:start_pos + seq_length], self.freqs_sin[start_pos:start_pos + seq_length])
+        # Avoid tensor scalar read on XLA (forces host sync); check device metadata on XLA and fallback zero-check elsewhere.
+        if self.freqs_cos.device != hidden_states.device or (hidden_states.device.type != "xla" and self.freqs_cos[0, 0] == 0):
+            self.reset_rope_buffers(device=hidden_states.device)
+        if position_ids is not None:
+            position_embeddings = (self.freqs_cos[position_ids], self.freqs_sin[position_ids])
+        else:
+            position_embeddings = (self.freqs_cos[start_pos:start_pos + seq_length], self.freqs_sin[start_pos:start_pos + seq_length])
         presents = []
         for layer, past_key_value in zip(self.layers, past_key_values):
             hidden_states, present = layer(
@@ -229,7 +352,8 @@ class MiniMindModel(nn.Module):
                 position_embeddings,
                 past_key_value=past_key_value,
                 use_cache=use_cache,
-                attention_mask=attention_mask
+                attention_mask=attention_mask,
+                segment_ids=segment_ids,
             )
             presents.append(present)
         hidden_states = self.norm(hidden_states)
@@ -247,14 +371,17 @@ class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
         if self.config.tie_word_embeddings: self.model.embed_tokens.weight = self.lm_head.weight
         self.post_init()
 
-    def forward(self, input_ids, attention_mask=None, past_key_values=None, use_cache=False, logits_to_keep=0, labels=None, **kwargs):
-        hidden_states, past_key_values, aux_loss = self.model(input_ids, attention_mask, past_key_values, use_cache, **kwargs)
+    def forward(self, input_ids, attention_mask=None, past_key_values=None, use_cache=False, logits_to_keep=0, labels=None, position_ids=None, segment_ids=None, **kwargs):
+        hidden_states, past_key_values, aux_loss = self.model(
+            input_ids, attention_mask, past_key_values, use_cache,
+            position_ids=position_ids, segment_ids=segment_ids, **kwargs
+        )
         slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
         logits = self.lm_head(hidden_states[:, slice_indices, :])
         loss = None
         if labels is not None:
             x, y = logits[..., :-1, :].contiguous(), labels[..., 1:].contiguous()
-            loss = F.cross_entropy(x.view(-1, x.size(-1)), y.view(-1), ignore_index=-100)
+            loss = F.cross_entropy(x.float().view(-1, x.size(-1)), y.view(-1), ignore_index=-100)
         return MoeCausalLMOutputWithPast(loss=loss, aux_loss=aux_loss, logits=logits, past_key_values=past_key_values, hidden_states=hidden_states)
     
     # https://github.com/jingyaogong/minimind/discussions/611

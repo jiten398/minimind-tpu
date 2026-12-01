@@ -1,9 +1,17 @@
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, IterableDataset, get_worker_info
 import torch
 import json
 import os
 import random
+import numpy as np
 from datasets import load_dataset, Features, Sequence, Value
+from dataset.packing_utils import pack_token_stream, load_packed_memmap_meta
+from dataset.kaggle_sources import (
+    is_mix_manifest,
+    iter_normalized_source,
+    load_mix_manifest,
+    mix_sources_weighted,
+)
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
 def pre_processing_chat(conversations, add_system_ratio=0.2):
@@ -254,6 +262,262 @@ class AgentRLDataset(Dataset):
         sample = self.samples[index]
         messages, tools = self.parse_conversations(sample['conversations'])
         return {'messages': messages, 'tools': tools, 'gt': sample['gt']}
+
+
+def build_sft_tokens_and_labels(conversations, tokenizer, bos_id, eos_id, max_length):
+    conversations = pre_processing_chat(conversations)
+    messages = []
+    tools = None
+    for message in conversations:
+        message = dict(message)
+        if message.get("role") == "system" and message.get("tools"):
+            tools = json.loads(message["tools"]) if isinstance(message["tools"], str) else message["tools"]
+        if message.get("tool_calls") and isinstance(message["tool_calls"], str):
+            message["tool_calls"] = json.loads(message["tool_calls"])
+        messages.append(message)
+    prompt = tokenizer.apply_chat_template(
+        messages,
+        tokenize=False,
+        add_generation_prompt=False,
+        tools=tools
+    )
+    prompt = post_processing_chat(prompt)
+    input_ids = tokenizer(prompt).input_ids[:max_length]
+    labels = [-100] * len(input_ids)
+    i = 0
+    while i < len(input_ids):
+        if input_ids[i:i + len(bos_id)] == bos_id:
+            start = i + len(bos_id)
+            end = start
+            while end < len(input_ids):
+                if input_ids[end:end + len(eos_id)] == eos_id:
+                    break
+                end += 1
+            for j in range(start, min(end + len(eos_id), len(input_ids))):
+                labels[j] = input_ids[j]
+            i = end + len(eos_id) if end < len(input_ids) else len(input_ids)
+        else:
+            i += 1
+    return input_ids, labels
+
+
+class PackedPretrainDataset(Dataset):
+    """Packs JSONL pretraining samples into fixed-length blocks with reset position_ids & segment_ids."""
+
+    def __init__(self, data_path, tokenizer, max_length=2048, max_doc_tokens=None):
+        super().__init__()
+        self.tokenizer = tokenizer
+        self.max_length = max_length
+        self.max_doc_tokens = max_doc_tokens or max_length
+        samples = load_dataset('json', data_files=data_path, split='train')
+
+        def _doc_iter():
+            bos = tokenizer.bos_token_id
+            eos = tokenizer.eos_token_id
+            for sample in samples:
+                toks = tokenizer(
+                    str(sample['text']),
+                    add_special_tokens=False,
+                    max_length=self.max_doc_tokens - 2,
+                    truncation=True,
+                ).input_ids
+                ids = [bos] + toks + [eos]
+                yield ids, list(ids)
+
+        self.blocks = [
+            (ids, lbls, pos, seg)
+            for ids, lbls, pos, seg, _ in pack_token_stream(
+                _doc_iter(),
+                seq_len=max_length,
+                pad_token_id=tokenizer.pad_token_id,
+                vocab_size=len(tokenizer),
+            )
+        ]
+
+    def __len__(self):
+        return len(self.blocks)
+
+    def __getitem__(self, index):
+        ids, lbls, pos, seg = self.blocks[index]
+        return (
+            torch.from_numpy(ids.astype(np.int64)),
+            torch.from_numpy(lbls.astype(np.int64)),
+            torch.from_numpy(pos.astype(np.int32)),
+            torch.from_numpy(seg.astype(np.int32)),
+        )
+
+
+class PackedSFTDataset(Dataset):
+    """Packs JSONL SFT conversations into fixed-length blocks with assistant-only loss & segment isolation."""
+
+    def __init__(self, jsonl_path, tokenizer, max_length=2048):
+        super().__init__()
+        self.tokenizer = tokenizer
+        self.max_length = max_length
+        features = Features({'conversations': [{'role': Value('string'), 'content': Value('string'), 'reasoning_content': Value('string'), 'tools': Value('string'), 'tool_calls': Value('string')}]})
+        samples = load_dataset('json', data_files=jsonl_path, split='train', features=features)
+        bos_id = tokenizer(f'{tokenizer.bos_token}assistant\n', add_special_tokens=False).input_ids
+        eos_id = tokenizer(f'{tokenizer.eos_token}\n', add_special_tokens=False).input_ids
+
+        def _doc_iter():
+            for sample in samples:
+                yield build_sft_tokens_and_labels(
+                    sample['conversations'], tokenizer, bos_id, eos_id, max_length
+                )
+
+        self.blocks = [
+            (ids, lbls, pos, seg)
+            for ids, lbls, pos, seg, _ in pack_token_stream(
+                _doc_iter(),
+                seq_len=max_length,
+                pad_token_id=tokenizer.pad_token_id,
+                vocab_size=len(tokenizer),
+            )
+        ]
+
+    def __len__(self):
+        return len(self.blocks)
+
+    def __getitem__(self, index):
+        ids, lbls, pos, seg = self.blocks[index]
+        return (
+            torch.from_numpy(ids.astype(np.int64)),
+            torch.from_numpy(lbls.astype(np.int64)),
+            torch.from_numpy(pos.astype(np.int32)),
+            torch.from_numpy(seg.astype(np.int32)),
+        )
+
+
+class MemmapPackedDataset(Dataset):
+    """Zero-copy memory-mapped dataset produced by scripts/prepare_packed_data.py."""
+
+    def __init__(self, data_dir: str):
+        super().__init__()
+        self.data_dir = data_dir
+        self.meta = load_packed_memmap_meta(data_dir)
+        self.num_blocks = int(self.meta["num_blocks"])
+        self.seq_len = int(self.meta["seq_len"])
+        dtypes = self.meta["dtypes"]
+        shape = (self.num_blocks, self.seq_len)
+        self._arrays = {
+            name: np.memmap(os.path.join(data_dir, f"{name}.bin"), dtype=dtypes[name], mode="r", shape=shape)
+            for name in ("input_ids", "labels", "position_ids", "segment_ids")
+        }
+
+    def __len__(self):
+        return self.num_blocks
+
+    def __getitem__(self, index):
+        return (
+            torch.from_numpy(np.array(self._arrays["input_ids"][index], dtype=np.int64)),
+            torch.from_numpy(np.array(self._arrays["labels"][index], dtype=np.int64)),
+            torch.from_numpy(np.array(self._arrays["position_ids"][index], dtype=np.int32)),
+            torch.from_numpy(np.array(self._arrays["segment_ids"][index], dtype=np.int32)),
+        )
+
+
+class StreamingPackedIterableDataset(IterableDataset):
+    """Streaming packed dataset for large Kaggle files, mix manifests, or HuggingFace datasets."""
+
+    def __init__(
+        self,
+        source,
+        tokenizer,
+        seq_len=2048,
+        stage="pretrain",
+        text_field="text",
+        hf_split="train",
+        hf_config=None,
+        max_doc_tokens=None,
+        skip_blocks=0,
+        mix_config=None,
+        seed=42,
+        repeat_exhausted=True,
+    ):
+        super().__init__()
+        self.source = source
+        self.tokenizer = tokenizer
+        self.seq_len = seq_len
+        self.stage = stage
+        self.text_field = text_field
+        self.hf_split = hf_split
+        self.hf_config = hf_config
+        self.max_doc_tokens = max_doc_tokens or seq_len
+        self.skip_blocks = skip_blocks
+        self.mix_config = mix_config
+        self.seed = seed
+        self.repeat_exhausted = repeat_exhausted
+        self.bos_id = tokenizer(f'{tokenizer.bos_token}assistant\n', add_special_tokens=False).input_ids
+        self.eos_id = tokenizer(f'{tokenizer.eos_token}\n', add_special_tokens=False).input_ids
+
+    def _raw_stream(self, worker_id: int, num_workers: int):
+        if self.mix_config is not None or (isinstance(self.source, str) and is_mix_manifest(self.source)):
+            manifest = self.mix_config if isinstance(self.mix_config, dict) else load_mix_manifest(self.mix_config or self.source)
+            yield from mix_sources_weighted(
+                manifest["sources"],
+                target_stage=self.stage,
+                seed=self.seed,
+                worker_id=worker_id,
+                num_workers=num_workers,
+                repeat_exhausted=bool(manifest.get("repeat_exhausted", self.repeat_exhausted)),
+            )
+            return
+
+        src_cfg = {
+            "path": self.source,
+            "hf_config": self.hf_config,
+            "hf_split": self.hf_split,
+            "text_field": self.text_field,
+        }
+        yield from iter_normalized_source(src_cfg, target_stage=self.stage, worker_id=worker_id, num_workers=num_workers)
+
+    def _doc_iter(self, worker_id: int, num_workers: int):
+        bos = self.tokenizer.bos_token_id
+        eos = self.tokenizer.eos_token_id
+        for sample in self._raw_stream(worker_id, num_workers):
+            if self.stage == "sft":
+                convs = sample.get("conversations")
+                if not convs:
+                    continue
+                yield build_sft_tokens_and_labels(
+                    convs, self.tokenizer, self.bos_id, self.eos_id, self.seq_len
+                )
+            else:
+                text = sample.get("text") or sample.get(self.text_field, "")
+                if not text:
+                    continue
+                toks = self.tokenizer(
+                    str(text),
+                    add_special_tokens=False,
+                    max_length=self.max_doc_tokens - 2,
+                    truncation=True,
+                ).input_ids
+                ids = [bos] + toks + [eos]
+                yield ids, list(ids)
+
+    def __iter__(self):
+        worker_info = get_worker_info()
+        worker_id = worker_info.id if worker_info is not None else 0
+        num_workers = worker_info.num_workers if worker_info is not None else 1
+        skipped = 0
+        # Split skip_blocks proportionally across workers when resuming.
+        target_skip = (self.skip_blocks + num_workers - 1 - worker_id) // num_workers if self.skip_blocks > 0 else 0
+        for ids, lbls, pos, seg, _ in pack_token_stream(
+            self._doc_iter(worker_id, num_workers),
+            seq_len=self.seq_len,
+            pad_token_id=self.tokenizer.pad_token_id,
+            vocab_size=len(self.tokenizer),
+            drop_remainder=True,
+        ):
+            if skipped < target_skip:
+                skipped += 1
+                continue
+            yield (
+                torch.from_numpy(ids.astype(np.int64)),
+                torch.from_numpy(lbls.astype(np.int64)),
+                torch.from_numpy(pos.astype(np.int32)),
+                torch.from_numpy(seg.astype(np.int32)),
+            )
 
 
 if __name__ == "__main__":

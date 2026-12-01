@@ -1,0 +1,29 @@
+{
+  "repeat_exhausted": true,
+  "notes": "Starter SFT instruction/chat mix covering English chat, Python coding, and Science/Physics QA. Add your Hindi/Odia instruction datasets under /kaggle/input/ or run scripts/discover_kaggle_datasets.py.",
+  "sources": [
+    {
+      "name": "python_code_alpaca",
+      "path": "iamtarun/python_code_instructions_18k_alpaca",
+      "hf_split": "train",
+      "domain": "code",
+      "weight": 0.35,
+      "repeat": true
+    },
+    {
+      "name": "science_sciq_qa",
+      "path": "allenai/sciq",
+      "hf_split": "train",
+      "domain": "science_gk",
+      "weight": 0.35,
+      "repeat": true
+    },
+    {
+      "name": "en_mini_chat",
+      "path": "../dataset/sft_t2t_mini.jsonl",
+      "domain": "en",
+      "weight": 0.30,
+      "repeat": true
+    }
+  ]
+}

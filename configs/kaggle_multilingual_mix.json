@@ -1,0 +1,82 @@
+{
+  "repeat_exhausted": true,
+  "notes": "Starter pretraining mix covering English, Hindi, Odia, Code, and Science/Physics/GK. Replace or append local /kaggle/input/... directories from your attached Kaggle datasets.",
+  "sources": [
+    {
+      "name": "en_fineweb_edu",
+      "path": "HuggingFaceFW/fineweb-edu",
+      "hf_config": "sample-100BT",
+      "hf_split": "train",
+      "text_field": "text",
+      "domain": "en",
+      "weight": 0.25,
+      "repeat": true
+    },
+    {
+      "name": "en_wikipedia_gk",
+      "path": "wikimedia/wikipedia",
+      "hf_config": "20231101.en",
+      "hf_split": "train",
+      "text_field": "text",
+      "domain": "science_gk",
+      "weight": 0.15,
+      "repeat": true
+    },
+    {
+      "name": "hi_indiccorp",
+      "path": "ai4bharat/IndicCorpV2",
+      "hf_config": "hin_Deva",
+      "hf_split": "train",
+      "text_field": "text",
+      "domain": "hi",
+      "weight": 0.15,
+      "repeat": true
+    },
+    {
+      "name": "hi_wikipedia",
+      "path": "wikimedia/wikipedia",
+      "hf_config": "20231101.hi",
+      "hf_split": "train",
+      "text_field": "text",
+      "domain": "hi",
+      "weight": 0.05,
+      "repeat": true
+    },
+    {
+      "name": "or_indiccorp",
+      "path": "ai4bharat/IndicCorpV2",
+      "hf_config": "ory_Orya",
+      "hf_split": "train",
+      "text_field": "text",
+      "domain": "or",
+      "weight": 0.12,
+      "repeat": true
+    },
+    {
+      "name": "or_wikipedia",
+      "path": "wikimedia/wikipedia",
+      "hf_config": "20231101.or",
+      "hf_split": "train",
+      "text_field": "text",
+      "domain": "or",
+      "weight": 0.03,
+      "repeat": true
+    },
+    {
+      "name": "code_python",
+      "path": "Nan-Do/code-search-net-python",
+      "hf_split": "train",
+      "domain": "code",
+      "weight": 0.15,
+      "repeat": true
+    },
+    {
+      "name": "science_sciq",
+      "path": "allenai/sciq",
+      "hf_split": "train",
+      "domain": "science_gk",
+      "weight": 0.10,
+      "repeat": true
+    }
+  ]
+}

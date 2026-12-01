@@ -10,10 +10,11 @@ import warnings
 from transformers import AutoTokenizer, AutoModelForCausalLM, Qwen3Config, Qwen3ForCausalLM, Qwen3MoeConfig, Qwen3MoeForCausalLM
 from model.model_minimind import MiniMindConfig, MiniMindForCausalLM
 from model.model_lora import apply_lora, merge_lora
+from trainer.tpu_utils import export_dcp_to_pth
 
 warnings.filterwarnings('ignore', category=UserWarning)
 
-def convert_torch2transformers_minimind(torch_path, transformers_path, dtype=torch.float16):
+def convert_torch2transformers_minimind(torch_path, transformers_path, dtype=torch.float16, tokenizer_dir='../model/'):
     MiniMindConfig.register_for_auto_class()
     MiniMindForCausalLM.register_for_auto_class("AutoModelForCausalLM")
     lm_model = MiniMindForCausalLM(lm_config)
@@ -24,7 +25,7 @@ def convert_torch2transformers_minimind(torch_path, transformers_path, dtype=tor
     model_params = sum(p.numel() for p in lm_model.parameters() if p.requires_grad)
     print(f'模型参数: {model_params / 1e6} 百万 = {model_params / 1e9} B (Billion)')
     lm_model.save_pretrained(transformers_path, safe_serialization=False)
-    tokenizer = AutoTokenizer.from_pretrained('../model/')
+    tokenizer = AutoTokenizer.from_pretrained(tokenizer_dir)
     tokenizer.save_pretrained(transformers_path)
     # ======= transformers-5.0的兼容低版本写法 =======
     if int(transformers.__version__.split('.')[0]) >= 5:
@@ -37,7 +38,7 @@ def convert_torch2transformers_minimind(torch_path, transformers_path, dtype=tor
 
 
 # QwenForCausalLM/LlamaForCausalLM结构兼容生态
-def convert_torch2transformers(torch_path, transformers_path, dtype=torch.float16):
+def convert_torch2transformers(torch_path, transformers_path, dtype=torch.float16, tokenizer_dir='../model/'):
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     state_dict = torch.load(torch_path, map_location=device)
     common_config = {
@@ -47,7 +48,7 @@ def convert_torch2transformers(torch_path, transformers_path, dtype=torch.float1
         "num_hidden_layers": lm_config.num_hidden_layers,
         "num_attention_heads": lm_config.num_attention_heads,
         "num_key_value_heads": lm_config.num_key_value_heads,
-        "head_dim": lm_config.hidden_size // lm_config.num_attention_heads,
+        "head_dim": getattr(lm_config, "head_dim", lm_config.hidden_size // lm_config.num_attention_heads),
         "max_position_embeddings": lm_config.max_position_embeddings,
         "rms_norm_eps": lm_config.rms_norm_eps,
         "rope_theta": lm_config.rope_theta,
@@ -83,7 +84,7 @@ def convert_torch2transformers(torch_path, transformers_path, dtype=torch.float1
     qwen_model.save_pretrained(transformers_path)
     model_params = sum(p.numel() for p in qwen_model.parameters() if p.requires_grad)
     print(f'模型参数: {model_params / 1e6} 百万 = {model_params / 1e9} B (Billion)')
-    tokenizer = AutoTokenizer.from_pretrained('../model/')
+    tokenizer = AutoTokenizer.from_pretrained(tokenizer_dir)
     tokenizer.save_pretrained(transformers_path)
 
     # ======= transformers-5.0的兼容低版本写法 =======
@@ -126,19 +127,42 @@ def convert_json_to_jinja(json_file_path, output_path):
 
 
 if __name__ == '__main__':
-    lm_config = MiniMindConfig(hidden_size=768, num_hidden_layers=8, max_seq_len=8192, use_moe=False)
+    import argparse
 
-    # convert torch to transformers
-    torch_path = f"../out/full_sft_{lm_config.hidden_size}{'_moe' if lm_config.use_moe else ''}.pth"
-    transformers_path = '../minimind-3'
-    convert_torch2transformers(torch_path, transformers_path)
+    parser = argparse.ArgumentParser(description="MiniMind Model Format Converter")
+    parser.add_argument("--mode", type=str, default="torch2hf", choices=["torch2hf", "torch2minimind", "hf2torch", "dcp2torch"],
+                        help="转换模式")
+    parser.add_argument("--preset", type=str, default=None, help="模型预设（如 64m, 198m-moe, 1b-tpu）")
+    parser.add_argument("--hidden_size", type=int, default=768)
+    parser.add_argument("--num_hidden_layers", type=int, default=8)
+    parser.add_argument("--vocab_size", type=int, default=None)
+    parser.add_argument("--tokenizer_path", type=str, default="../model/")
+    parser.add_argument("--use_moe", type=int, default=0, choices=[0, 1])
+    parser.add_argument("--torch_path", type=str, default=None)
+    parser.add_argument("--hf_path", type=str, default="../minimind-3")
+    parser.add_argument("--dcp_step_dir", type=str, default=None, help="TPU SPMD checkpoint step 目录（如 ../checkpoints_tpu/pretrain_2048/step_00001000）")
+    parser.add_argument("--dtype", type=str, default="float16", choices=["float16", "bfloat16"])
+    cli_args = parser.parse_args()
 
-    # # merge lora
-    # base_torch_path = f"../out/full_sft_{lm_config.hidden_size}{'_moe' if lm_config.use_moe else ''}.pth"
-    # lora_path = f"../out/lora_identity_{lm_config.hidden_size}{'_moe' if lm_config.use_moe else ''}.pth"
-    # merged_torch_path = f"../out/merge_identity_{lm_config.hidden_size}{'_moe' if lm_config.use_moe else ''}.pth"
-    # convert_merge_base_lora(base_torch_path, lora_path, merged_torch_path)
+    dtype = torch.bfloat16 if cli_args.dtype == "bfloat16" else torch.float16
+    tok_vocab = len(AutoTokenizer.from_pretrained(cli_args.tokenizer_path))
+    vocab_override = cli_args.vocab_size if cli_args.vocab_size is not None else tok_vocab
+    if cli_args.preset:
+        lm_config = MiniMindConfig.from_preset(cli_args.preset, vocab_size=vocab_override, use_moe=bool(cli_args.use_moe) if cli_args.use_moe else False)
+    else:
+        lm_config = MiniMindConfig(hidden_size=cli_args.hidden_size, num_hidden_layers=cli_args.num_hidden_layers, vocab_size=vocab_override, use_moe=bool(cli_args.use_moe))
 
-    # convert_transformers2torch(transformers_path, torch_path)
-    # convert_json_to_jinja('../model/tokenizer_config.json', '../model/chat_template.jinja')
-    # convert_jinja_to_json('../model/chat_template.jinja')
+    moe_suffix = '_moe' if lm_config.use_moe else ''
+    torch_path = cli_args.torch_path or f"../out/full_sft_{lm_config.hidden_size}{moe_suffix}.pth"
+
+    if cli_args.mode == "dcp2torch":
+        if not cli_args.dcp_step_dir:
+            raise ValueError("--dcp_step_dir is required for dcp2torch mode")
+        out = export_dcp_to_pth(cli_args.dcp_step_dir, torch_path, dtype=dtype)
+        print(f"SPMD DCP checkpoint 已合并导出为 PyTorch 格式: {out}")
+    elif cli_args.mode == "torch2hf":
+        convert_torch2transformers(torch_path, cli_args.hf_path, dtype=dtype, tokenizer_dir=cli_args.tokenizer_path)
+    elif cli_args.mode == "torch2minimind":
+        convert_torch2transformers_minimind(torch_path, cli_args.hf_path, dtype=dtype, tokenizer_dir=cli_args.tokenizer_path)
+    elif cli_args.mode == "hf2torch":
+        convert_transformers2torch(cli_args.hf_path, torch_path)
