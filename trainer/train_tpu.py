@@ -12,6 +12,7 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 import datasets  # noqa: F401
 import torch
+import torch.nn.functional as F
 from torch import optim
 from torch.utils.data import DataLoader
 from transformers import AutoTokenizer
@@ -19,8 +20,10 @@ from transformers import AutoTokenizer
 from dataset.kaggle_sources import is_mix_manifest
 from dataset.lm_dataset import (
     MemmapPackedDataset,
+    NormalizedDPODataset,
     PackedPretrainDataset,
     PackedSFTDataset,
+    StreamingDPODataset,
     StreamingPackedIterableDataset,
 )
 from trainer.tpu_utils import (
@@ -54,11 +57,18 @@ from trainer.trainer_utils import (
 warnings.filterwarnings("ignore")
 
 
+STAGE_DEFAULTS = {
+    "pretrain": {"from_weight": "none", "save_weight": "pretrain", "lr": 3e-4, "warmup_ratio": 0.03},
+    "sft": {"from_weight": "pretrain", "save_weight": "full_sft", "lr": 1.5e-5, "warmup_ratio": 0.05},
+    "dpo": {"from_weight": "full_sft", "save_weight": "dpo", "lr": 5e-7, "warmup_ratio": 0.10},
+}
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description="MiniMind TPU SPMD/FSDPv2 Trainer")
     add_model_args(parser)
-    parser.add_argument("--stage", type=str, default="pretrain", choices=["pretrain", "sft"],
-                        help="训练阶段（pretrain=预训练，sft=指令微调）")
+    parser.add_argument("--stage", type=str, default="pretrain", choices=["pretrain", "sft", "dpo"],
+                        help="训练阶段（pretrain=预训练，sft=指令微调，dpo=偏好对齐）")
     parser.add_argument("--data_path", type=str, default="../dataset/pretrain_t2t_mini.jsonl",
                         help="数据路径（.jsonl、memmap目录、mix清单.json、Kaggle目录、或HuggingFace数据集名）")
     parser.add_argument("--mix_config", type=str, default=None,
@@ -72,8 +82,9 @@ def parse_args():
     parser.add_argument("--tokenizer_path", type=str, default="../model", help="Tokenizer目录")
     parser.add_argument("--save_dir", type=str, default="../out", help="导出单文件权重目录")
     parser.add_argument("--ckpt_dir", type=str, default="../checkpoints_tpu", help="SPMD断点目录")
-    parser.add_argument("--save_weight", type=str, default=None, help="权重前缀名（默认同stage）")
-    parser.add_argument("--from_weight", type=str, default="none", help="初始权重前缀名（none从头初始化）")
+    parser.add_argument("--save_weight", type=str, default=None, help="权重前缀名（默认按stage: pretrain/full_sft/dpo）")
+    parser.add_argument("--from_weight", type=str, default="auto", help="初始权重前缀名或.pth路径（auto按stage解析）")
+    parser.add_argument("--ref_weight", type=str, default=None, help="DPO参考模型权重前缀名或.pth路径（默认同from_weight）")
     parser.add_argument("--from_resume", type=int, default=0, choices=[0, 1], help="是否从最新TPU断点恢复")
     parser.add_argument("--epochs", type=int, default=1, help="训练轮数")
     parser.add_argument("--max_steps", type=int, default=0, help="最大优化器更新步数（0表示不限制）")
@@ -81,8 +92,9 @@ def parse_args():
     parser.add_argument("--batch_size", type=int, default=32, help="全局per-step batch size（需能被TPU核心数整除）")
     parser.add_argument("--accumulation_steps", type=int, default=4, help="梯度累积步数")
     parser.add_argument("--max_seq_len", type=int, default=2048, help="打包序列长度（建议128倍数如1024/2048）")
-    parser.add_argument("--learning_rate", type=float, default=3e-4, help="峰值学习率（1B预训练推荐3e-4，SFT推荐1e-5）")
-    parser.add_argument("--warmup_ratio", type=float, default=0.03, help="线性warmup比例")
+    parser.add_argument("--learning_rate", type=float, default=None, help="峰值学习率（默认: pretrain=3e-4, sft=1.5e-5, dpo=5e-7）")
+    parser.add_argument("--warmup_ratio", type=float, default=None, help="线性warmup比例（默认按stage: 0.03/0.05/0.10）")
+    parser.add_argument("--beta", type=float, default=0.1, help="DPO KL惩罚系数 beta")
     parser.add_argument("--weight_decay", type=float, default=0.1, help="AdamW权重衰减")
     parser.add_argument("--grad_clip", type=float, default=1.0, help="全局梯度裁剪阈值")
     parser.add_argument("--grad_checkpoint", type=str, default="auto", choices=["auto", "0", "1"],
@@ -93,6 +105,10 @@ def parse_args():
     parser.add_argument("--save_interval", type=int, default=500, help="断点保存间隔（优化器步数）")
     parser.add_argument("--keep_checkpoints", type=int, default=2, help="保留最近N个断点目录以节省磁盘")
     parser.add_argument("--export_pth", type=int, default=1, choices=[0, 1], help="保存/结束时是否合并导出.pth文件")
+    parser.add_argument("--export_hf", type=str, default="", help="结束时导出HuggingFace Instruct目录（如 ../minimind-tpu-instruct）")
+    parser.add_argument("--hf_format", type=str, default="qwen3", choices=["qwen3", "minimind"], help="导出HuggingFace架构格式")
+    parser.add_argument("--hf_dtype", type=str, default="bfloat16", choices=["bfloat16", "float16"], help="导出HuggingFace权重精度")
+    parser.add_argument("--model_name", type=str, default="minimind-tpu-instruct", help="导出Model Card模型名称")
     parser.add_argument("--max_runtime_minutes", type=float, default=510.0,
                         help="单次运行时间上限（分钟，默认510适应Kaggle 9小时限制；0为不限制）")
     parser.add_argument("--xla_cache_dir", type=str, default="../xla_cache", help="XLA持久化编译缓存目录")
@@ -103,7 +119,7 @@ def parse_args():
     return parser.parse_args()
 
 
-def detect_data_format(data_path: str, requested: str, mix_config: str = None) -> str:
+def detect_data_format(data_path: str, requested: str, mix_config: str = None, stage: str = "pretrain") -> str:
     if mix_config:
         return "mix"
     if requested != "auto":
@@ -112,13 +128,31 @@ def detect_data_format(data_path: str, requested: str, mix_config: str = None) -
         return "memmap"
     if is_mix_manifest(data_path):
         return "mix"
-    if os.path.isfile(data_path) and data_path.lower().endswith(".jsonl"):
-        # Packed in-memory works fast for <=2.5 GB JSONL files; larger or multi-file inputs stream cleanly.
+    local_exts = (".jsonl", ".ndjson", ".json", ".csv", ".tsv", ".parquet") if stage == "dpo" else (".jsonl",)
+    if os.path.isfile(data_path) and data_path.lower().endswith(local_exts):
+        # Packed/normalized in-memory works fast for <=2.5 GB local files; larger or multi-file inputs stream cleanly.
         return "packed_jsonl" if os.path.getsize(data_path) <= 2_500_000_000 else "streaming"
     return "streaming"
 
 
 def build_dataset(args, tokenizer, data_format: str, skip_blocks: int = 0):
+    if args.stage == "dpo":
+        if data_format == "packed_jsonl":
+            return NormalizedDPODataset(args.data_path, tokenizer, seq_len=args.max_seq_len), False
+        return (
+            StreamingDPODataset(
+                source=args.mix_config or args.data_path,
+                tokenizer=tokenizer,
+                seq_len=args.max_seq_len,
+                hf_split=args.hf_split,
+                hf_config=args.hf_config,
+                skip_samples=skip_blocks,
+                mix_config=(args.mix_config or (args.data_path if data_format == "mix" else None)),
+                seed=args.seed,
+            ),
+            True,
+        )
+
     if data_format == "memmap":
         return MemmapPackedDataset(args.data_path), False
     if data_format == "packed_jsonl":
@@ -142,15 +176,118 @@ def build_dataset(args, tokenizer, data_format: str, skip_blocks: int = 0):
     )
 
 
+def _resolve_weight_path(save_dir: str, weight_spec: str, lm_config) -> str | None:
+    if not weight_spec or weight_spec == "none":
+        return None
+    if os.path.isfile(weight_spec):
+        return weight_spec
+    moe_suffix = "_moe" if lm_config.use_moe else ""
+    candidate = os.path.join(save_dir, f"{weight_spec}_{lm_config.hidden_size}{moe_suffix}.pth")
+    if not os.path.exists(candidate):
+        raise FileNotFoundError(f"Initial weight not found: {candidate}")
+    return candidate
+
+
+def _init_tpu_model(lm_config, attn_impl: str, mesh, num_devices: int, grad_checkpoint: str, weight_path: str | None = None, frozen: bool = False):
+    from model.model_minimind import MiniMindForCausalLM
+
+    prev_dtype = torch.get_default_dtype()
+    torch.set_default_dtype(torch.bfloat16)
+    try:
+        model = MiniMindForCausalLM(lm_config)
+    finally:
+        torch.set_default_dtype(prev_dtype)
+
+    if weight_path is not None:
+        weights = torch.load(weight_path, map_location="cpu")
+        model.load_state_dict(weights, strict=False)
+        model = model.to(torch.bfloat16)
+
+    set_model_attn_impl(model, attn_impl)
+    if frozen:
+        model.eval()
+        model.requires_grad_(False)
+
+    wrapped, use_dcp, use_ckpt = wrap_model_fsdp_v2(
+        model,
+        mesh=mesh,
+        num_devices=num_devices,
+        grad_checkpoint=("0" if frozen else grad_checkpoint),
+    )
+    if frozen:
+        wrapped.eval()
+        wrapped.requires_grad_(False)
+    return wrapped, use_dcp, use_ckpt
+
+
+def _compute_sequence_log_probs(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+    """Memory-efficient per-token log p(labels | logits) without extra log_softmax tensor allocation."""
+    vocab_size = logits.size(-1)
+    nll = F.cross_entropy(
+        logits.float().reshape(-1, vocab_size),
+        labels.reshape(-1),
+        reduction="none",
+    ).reshape(labels.shape)
+    return -nll
+
+
+def _compute_dpo_step_loss(model, ref_model, batch, mesh, num_devices: int, lm_config, beta: float):
+    bsz, seq_len = batch["x_chosen"].shape
+    # Interleave [chosen_i, rejected_i] so SPMD ("fsdp", None) gives every chip balanced pairs.
+    x = torch.stack([batch["x_chosen"], batch["x_rejected"]], dim=1).reshape(bsz * 2, seq_len)
+    y = torch.stack([batch["y_chosen"], batch["y_rejected"]], dim=1).reshape(bsz * 2, seq_len)
+    mask = torch.stack([batch["mask_chosen"], batch["mask_rejected"]], dim=1).reshape(bsz * 2, seq_len).float()
+    x, y, mask = shard_batch((x, y, mask), mesh, num_devices)
+
+    with torch.no_grad():
+        ref_logits = ref_model(x).logits
+        ref_lp = (_compute_sequence_log_probs(ref_logits, y) * mask).sum(dim=1)
+
+    outputs = model(x)
+    policy_lp = (_compute_sequence_log_probs(outputs.logits, y) * mask).sum(dim=1)
+
+    pi_pairs = policy_lp.view(bsz, 2)
+    ref_pairs = ref_lp.view(bsz, 2)
+    pi_logratios = pi_pairs[:, 0] - pi_pairs[:, 1]
+    ref_logratios = ref_pairs[:, 0] - ref_pairs[:, 1]
+    dpo_loss = -F.logsigmoid(beta * (pi_logratios - ref_logratios)).mean()
+
+    chosen_rewards = beta * (pi_pairs[:, 0] - ref_pairs[:, 0]).detach()
+    rejected_rewards = beta * (pi_pairs[:, 1] - ref_pairs[:, 1]).detach()
+    reward_acc = (chosen_rewards > rejected_rewards).float().mean().detach()
+    reward_margin = (chosen_rewards - rejected_rewards).mean().detach()
+    aux_loss = outputs.aux_loss if lm_config.use_moe else dpo_loss.new_zeros(())
+    return dpo_loss, aux_loss, reward_acc, reward_margin
+
+
+def _maybe_export_hf(args, out_pth: str, lm_config) -> None:
+    if not args.export_hf or not is_tpu_master():
+        return
+    from scripts.convert_model import export_instruct_hf_bundle
+
+    hf_dtype = torch.bfloat16 if args.hf_dtype == "bfloat16" else torch.float16
+    export_instruct_hf_bundle(
+        torch_path=out_pth,
+        hf_path=args.export_hf,
+        lm_config=lm_config,
+        tokenizer_dir=args.tokenizer_path,
+        hf_format=args.hf_format,
+        dtype=hf_dtype,
+        model_name=args.model_name,
+    )
+
+
 def main():
     args = parse_args()
-    save_weight = args.save_weight or ("pretrain" if args.stage == "pretrain" else "full_sft")
+    defaults = STAGE_DEFAULTS[args.stage]
+    save_weight = args.save_weight or defaults["save_weight"]
+    resolved_from = defaults["from_weight"] if args.from_weight == "auto" else args.from_weight
+    learning_rate = args.learning_rate if args.learning_rate is not None else defaults["lr"]
+    warmup_ratio = args.warmup_ratio if args.warmup_ratio is not None else defaults["warmup_ratio"]
 
     # Must initialize XLA persistent cache and SPMD env before creating any XLA tensors.
     setup_tpu_env(xla_cache_dir=args.xla_cache_dir, spmd=not args.no_spmd)
     setup_seed(args.seed)
-
-    from model.model_minimind import MiniMindForCausalLM
 
     mesh, num_devices = create_spmd_mesh(tp_size=args.tp_size) if not args.no_spmd else (None, 1)
     device = get_xla_device()
@@ -177,32 +314,38 @@ def main():
     attn_impl = probe_pallas_flash_attention(lm_config, device)
     lm_config.attn_implementation = attn_impl
 
-    # Initialize directly in bfloat16 on CPU first to halve host RAM footprint for 1B+.
-    prev_dtype = torch.get_default_dtype()
-    torch.set_default_dtype(torch.bfloat16)
-    try:
-        model = MiniMindForCausalLM(lm_config)
-    finally:
-        torch.set_default_dtype(prev_dtype)
-
-    if args.from_weight != "none":
-        weight_path = os.path.join(args.save_dir, f"{args.from_weight}_{lm_config.hidden_size}{moe_suffix}.pth")
-        if not os.path.exists(weight_path):
-            raise FileNotFoundError(f"Initial weight not found: {weight_path}")
-        weights = torch.load(weight_path, map_location="cpu")
-        model.load_state_dict(weights, strict=False)
-        model = model.to(torch.bfloat16)
-
-    set_model_attn_impl(model, attn_impl)
+    weight_path = _resolve_weight_path(args.save_dir, resolved_from, lm_config)
+    model, use_dcp, use_ckpt = _init_tpu_model(
+        lm_config,
+        attn_impl=attn_impl,
+        mesh=mesh,
+        num_devices=num_devices,
+        grad_checkpoint=args.grad_checkpoint,
+        weight_path=weight_path,
+        frozen=False,
+    )
     get_model_params(model, lm_config)
 
-    model, use_dcp, use_ckpt = wrap_model_fsdp_v2(
-        model, mesh=mesh, num_devices=num_devices, grad_checkpoint=args.grad_checkpoint
-    )
+    ref_model = None
+    if args.stage == "dpo":
+        ref_spec = args.ref_weight if args.ref_weight is not None else resolved_from
+        ref_weight_path = _resolve_weight_path(args.save_dir, ref_spec, lm_config)
+        if ref_weight_path is None:
+            Logger("[TPU] Warning: --stage dpo starting without reference weights (--from_weight none); cloning policy init.")
+            ref_weight_path = weight_path
+        ref_model, _, _ = _init_tpu_model(
+            lm_config,
+            attn_impl=attn_impl,
+            mesh=mesh,
+            num_devices=num_devices,
+            grad_checkpoint="0",
+            weight_path=ref_weight_path,
+            frozen=True,
+        )
 
     optimizer = optim.AdamW(
         model.parameters(),
-        lr=args.learning_rate,
+        lr=learning_rate,
         betas=(0.9, 0.95),
         weight_decay=args.weight_decay,
     )
@@ -218,11 +361,13 @@ def main():
                 f"batch_in_epoch={start_batch_in_epoch}, tokens={tokens_seen:,}"
             )
 
-    data_format = detect_data_format(args.data_path, args.data_format, mix_config=args.mix_config)
+    data_format = detect_data_format(args.data_path, args.data_format, mix_config=args.mix_config, stage=args.stage)
     initial_skip_blocks = start_batch_in_epoch * args.batch_size
     train_ds, is_streaming = build_dataset(args, tokenizer, data_format, skip_blocks=initial_skip_blocks)
 
-    tokens_per_opt_step = args.batch_size * args.max_seq_len * args.accumulation_steps
+    dpo_seq_mult = 2 if args.stage == "dpo" else 1
+    tokens_per_batch = args.batch_size * args.max_seq_len * dpo_seq_mult
+    tokens_per_opt_step = tokens_per_batch * args.accumulation_steps
     if is_streaming:
         if args.max_steps > 0:
             total_opt_steps = args.max_steps
@@ -234,7 +379,7 @@ def main():
     else:
         batches_per_epoch = len(train_ds) // args.batch_size
         if batches_per_epoch == 0:
-            raise ValueError(f"Dataset has {len(train_ds)} blocks, fewer than --batch_size {args.batch_size}.")
+            raise ValueError(f"Dataset has {len(train_ds)} items, fewer than --batch_size {args.batch_size}.")
         if start_batch_in_epoch >= batches_per_epoch:
             start_epoch += 1
             start_batch_in_epoch = 0
@@ -246,9 +391,9 @@ def main():
             total_opt_steps = min(total_opt_steps, math.ceil(args.max_tokens / tokens_per_opt_step))
 
     Logger(
-        f"[TPU] Devices={num_devices}, FSDPv2={use_dcp}, GradCkpt={use_ckpt}, Attn={attn_impl}, "
-        f"DataFormat={data_format}, SeqLen={args.max_seq_len}, GlobalBS={args.batch_size}, "
-        f"Accum={args.accumulation_steps}, Tokens/Step={tokens_per_opt_step:,}, TotalOptSteps={total_opt_steps:,}"
+        f"[TPU] Stage={args.stage}, Devices={num_devices}, FSDPv2={use_dcp}, GradCkpt={use_ckpt}, Attn={attn_impl}, "
+        f"DataFormat={data_format}, SeqLen={args.max_seq_len}, GlobalBS={args.batch_size}, Accum={args.accumulation_steps}, "
+        f"LR={learning_rate:.2e}, Tokens/Step={tokens_per_opt_step:,}, TotalOptSteps={total_opt_steps:,}"
     )
 
     wandb = None
@@ -259,6 +404,9 @@ def main():
         wandb.init(project=args.wandb_project, name=run_name, id=wandb_id, resume=resume)
 
     flops_per_token = estimate_flops_per_token(lm_config, seq_len=args.max_seq_len)
+    if args.stage == "dpo":
+        # DPO runs policy forward+backward (6N) plus frozen reference forward (2N) on both chosen and rejected.
+        flops_per_token *= (4.0 / 3.0)
     budget_guard = SessionBudgetGuard(args.max_runtime_minutes)
 
     model.train()
@@ -267,6 +415,8 @@ def main():
     micro_step = 0
     accum_loss = torch.zeros((), dtype=torch.float32, device=device)
     accum_aux = torch.zeros((), dtype=torch.float32, device=device)
+    accum_acc = torch.zeros((), dtype=torch.float32, device=device)
+    accum_margin = torch.zeros((), dtype=torch.float32, device=device)
 
     t_log_start = time.monotonic()
     tokens_since_log = 0
@@ -302,28 +452,36 @@ def main():
 
         for batch in tpu_loader:
             batch_idx += 1
-            input_ids, labels, position_ids, segment_ids = shard_batch(batch, mesh, num_devices)
+            if args.stage == "dpo":
+                dpo_loss_val, aux_loss, r_acc, r_margin = _compute_dpo_step_loss(
+                    model, ref_model, batch, mesh, num_devices, lm_config, args.beta
+                )
+                raw_loss = dpo_loss_val + aux_loss
+                accum_acc = accum_acc + r_acc.float() / args.accumulation_steps
+                accum_margin = accum_margin + r_margin.float() / args.accumulation_steps
+            else:
+                input_ids, labels, position_ids, segment_ids = shard_batch(batch, mesh, num_devices)
+                res = model(
+                    input_ids,
+                    position_ids=position_ids,
+                    segment_ids=segment_ids,
+                    labels=labels,
+                )
+                aux_loss = res.aux_loss if lm_config.use_moe else res.loss.new_zeros(())
+                raw_loss = res.loss + aux_loss
 
-            res = model(
-                input_ids,
-                position_ids=position_ids,
-                segment_ids=segment_ids,
-                labels=labels,
-            )
-            aux_loss = res.aux_loss if lm_config.use_moe else res.loss.new_zeros(())
-            raw_loss = res.loss + aux_loss
             loss = raw_loss / args.accumulation_steps
             loss.backward()
 
             accum_loss = accum_loss + raw_loss.detach().float() / args.accumulation_steps
             accum_aux = accum_aux + aux_loss.detach().float() / args.accumulation_steps
             micro_step += 1
-            tokens_seen += args.batch_size * args.max_seq_len
-            tokens_since_log += args.batch_size * args.max_seq_len
+            tokens_seen += tokens_per_batch
+            tokens_since_log += tokens_per_batch
 
             if micro_step % args.accumulation_steps == 0:
                 opt_step += 1
-                lr = get_lr(opt_step, total_opt_steps, args.learning_rate, args.warmup_ratio)
+                lr = get_lr(opt_step, total_opt_steps, learning_rate, warmup_ratio)
                 for param_group in optimizer.param_groups:
                     param_group["lr"] = lr
 
@@ -344,27 +502,37 @@ def main():
                     peak_tflops = 197.0 * num_devices
                     mfu_pct = 100.0 * achieved_tflops / peak_tflops
                     eta_hr = (total_opt_steps - opt_step) * tokens_per_opt_step / max(tok_per_s, 1.0) / 3600.0
+                    dpo_metrics = ""
+                    log_dict = {
+                        "loss": loss_val,
+                        "aux_loss": aux_val,
+                        "learning_rate": lr,
+                        "tokens_seen": tokens_seen,
+                        "tokens_per_sec": tok_per_s,
+                        "tflops": achieved_tflops,
+                        "mfu_pct": mfu_pct,
+                    }
+                    if args.stage == "dpo":
+                        acc_val = float(accum_acc.item())
+                        margin_val = float(accum_margin.item())
+                        dpo_metrics = f" acc={acc_val:.3f} margin={margin_val:.3f}"
+                        log_dict["dpo_reward_acc"] = acc_val
+                        log_dict["dpo_reward_margin"] = margin_val
                     Logger(
                         f"Epoch:[{epoch + 1}/{args.epochs}] Step:[{opt_step}/{total_opt_steps}] "
-                        f"loss={loss_val:.4f} aux={aux_val:.4f} lr={lr:.2e} "
+                        f"loss={loss_val:.4f} aux={aux_val:.4f}{dpo_metrics} lr={lr:.2e} "
                         f"tokens={tokens_seen / 1e9:.4f}B speed={tok_per_s:,.0f} tok/s "
                         f"TFLOPS={achieved_tflops:.1f} MFU={mfu_pct:.1f}% ETA={eta_hr:.2f}h"
                     )
                     if wandb and is_tpu_master():
-                        wandb.log({
-                            "loss": loss_val,
-                            "aux_loss": aux_val,
-                            "learning_rate": lr,
-                            "tokens_seen": tokens_seen,
-                            "tokens_per_sec": tok_per_s,
-                            "tflops": achieved_tflops,
-                            "mfu_pct": mfu_pct,
-                        }, step=opt_step)
+                        wandb.log(log_dict, step=opt_step)
                     t_log_start = time.monotonic()
                     tokens_since_log = 0
 
                 accum_loss.zero_()
                 accum_aux.zero_()
+                accum_acc.zero_()
+                accum_margin.zero_()
 
                 hit_save = (args.save_interval > 0 and opt_step % args.save_interval == 0)
                 hit_budget = budget_guard.should_stop()
@@ -390,6 +558,8 @@ def main():
                         out_pth = os.path.join(args.save_dir, f"{save_weight}_{lm_config.hidden_size}{moe_suffix}.pth")
                         export_dcp_to_pth(step_dir, out_pth, dtype=torch.bfloat16)
                         Logger(f"[TPU] Exported consolidated weights -> {out_pth}")
+                        if hit_limit:
+                            _maybe_export_hf(args, out_pth, lm_config)
                     if hit_budget or hit_limit:
                         stopped_early = True
                         if hit_budget:
@@ -424,6 +594,7 @@ def main():
             out_pth = os.path.join(args.save_dir, f"{save_weight}_{lm_config.hidden_size}{moe_suffix}.pth")
             export_dcp_to_pth(step_dir, out_pth, dtype=torch.bfloat16)
             Logger(f"[TPU] Final exported weights -> {out_pth}")
+            _maybe_export_hf(args, out_pth, lm_config)
 
 
 if __name__ == "__main__":

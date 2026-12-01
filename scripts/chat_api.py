@@ -1,19 +1,29 @@
+import os
 from openai import OpenAI
 
 client = OpenAI(
-    api_key="sk-123",
-    base_url="http://localhost:11434/v1"
+    api_key=os.environ.get("OPENAI_API_KEY", "sk-123"),
+    base_url=os.environ.get("OPENAI_BASE_URL", "http://localhost:8998/v1")
 )
+MODEL_NAME = os.environ.get("MINIMIND_MODEL", "minimind-tpu-instruct")
 stream = True
-conversation_history_origin = []
+conversation_history_origin = [
+    {
+        "role": "system",
+        "content": "You are minimind-tpu-instruct, a helpful multilingual assistant fluent in English, Hindi, Odia, Programming, Physics, Science, and General Knowledge.",
+    }
+]
 conversation_history = conversation_history_origin.copy()
 history_messages_num = 0  # 必须设置为偶数（Q+A），为0则不携带历史对话
 while True:
     query = input('[Q]: ')
     conversation_history.append({"role": "user", "content": query})
+    messages = conversation_history if history_messages_num == 0 else conversation_history[-(history_messages_num + 1):]
+    if history_messages_num == 0:
+        messages = [conversation_history[0], conversation_history[-1]]
     response = client.chat.completions.create(
-        model="minimind-local:latest",
-        messages=conversation_history[-(history_messages_num or 1):],
+        model=MODEL_NAME,
+        messages=messages,
         stream=stream,
         temperature=0.8,
         max_tokens=2048,

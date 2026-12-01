@@ -5,6 +5,10 @@ out
 checkpoints/
 checkpoints_tpu/
 xla_cache/
+minimind-tpu-instruct/
+model_multilingual/
+configs/discovered_*_mix.json
+packed_*/
 .pytest_cache/
 website/
 docs-minimind/

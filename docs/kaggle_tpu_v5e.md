@@ -109,26 +109,42 @@ python train_tpu.py \
   --from_resume 1
 ```
 
-### D. SFT & Export to HuggingFace / PyTorch
+### D. Multilingual Instruct (`SFT -> DPO`) & Export `minimind-tpu-instruct`
+See [minimind_tpu_instruct.md](minimind_tpu_instruct.md) for the full end-to-end guide, or run:
 ```bash
 cd trainer
 python train_tpu.py \
   --stage sft \
   --preset 1b-tpu \
   --from_weight pretrain \
-  --data_path ../dataset/sft_t2t_mini.jsonl \
+  --mix_config ../configs/kaggle_sft_mix.json \
   --max_seq_len 2048 \
   --batch_size 32 \
   --accumulation_steps 2 \
-  --learning_rate 1e-5 \
-  --epochs 2 \
+  --learning_rate 1.5e-5 \
+  --max_steps 5000 \
   --save_dir /kaggle/working/out
 
-# Convert consolidated .pth to HuggingFace Qwen3 format:
+python train_tpu.py \
+  --stage dpo \
+  --preset 1b-tpu \
+  --from_weight full_sft \
+  --mix_config ../configs/kaggle_dpo_mix.json \
+  --max_seq_len 2048 \
+  --batch_size 16 \
+  --accumulation_steps 4 \
+  --learning_rate 5e-7 \
+  --beta 0.1 \
+  --max_steps 2000 \
+  --save_dir /kaggle/working/out \
+  --export_hf /kaggle/working/minimind-tpu-instruct \
+  --model_name minimind-tpu-instruct
+
+# Or manually export an existing .pth checkpoint as a full HuggingFace Instruct bundle:
 cd ../scripts
 python convert_model.py \
-  --mode torch2hf \
+  --mode export_instruct \
   --preset 1b-tpu \
-  --torch_path /kaggle/working/out/full_sft_2048.pth \
-  --hf_path /kaggle/working/minimind-1b-hf
+  --torch_path /kaggle/working/out/dpo_2048.pth \
+  --hf_path /kaggle/working/minimind-tpu-instruct
 ```

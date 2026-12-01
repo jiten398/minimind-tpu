@@ -16,12 +16,14 @@ if ROOT_DIR not in sys.path:
 from dataset.kaggle_sources import (
     detect_script_profile,
     is_mix_manifest,
+    load_mix_manifest,
     mix_sources_weighted,
     normalize_row_to_conversations,
+    normalize_row_to_dpo,
     normalize_row_to_text,
 )
 from dataset.packing_utils import pack_token_stream
-from scripts.discover_kaggle_datasets import build_manifests, inspect_dataset_dir
+from scripts.discover_kaggle_datasets import build_dpo_manifest, build_manifests, inspect_dataset_dir
 from trainer.train_tokenizer import train_tokenizer
 
 
@@ -149,3 +151,63 @@ class TestKaggleMultiFormatSources(unittest.TestCase):
             blocks = list(pack_token_stream(docs, seq_len=128, pad_token_id=pad_id, vocab_size=tok.get_vocab_size()))
             self.assertGreaterEqual(len(blocks), 1)
             self.assertEqual(blocks[0][0].shape, (128,))
+
+    def test_dpo_normalizers_discovery_configs_and_notebook(self):
+        # 1. Camel-AI physics SFT schema
+        phys_row = {"message_1": "What is entropy?", "message_2": "A measure of disorder/microstates."}
+        phys_convs = normalize_row_to_conversations(phys_row)
+        self.assertEqual(phys_convs[0]["content"], "What is entropy?")
+        self.assertEqual(phys_convs[1]["content"], "A measure of disorder/microstates.")
+
+        # 2. Conversational DPO (UltraFeedback schema)
+        uf_row = {
+            "chosen": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Good answer"}],
+            "rejected": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Bad answer"}],
+        }
+        uf_pair = normalize_row_to_dpo(uf_row)
+        self.assertIsNotNone(uf_pair)
+        self.assertEqual(uf_pair["chosen"][1]["content"], "Good answer")
+        self.assertEqual(uf_pair["rejected"][1]["content"], "Bad answer")
+
+        # 3. String DPO (Orca DPO schema)
+        orca_row = {"system": "Be precise.", "question": "2+2?", "chosen": "4", "rejected": "5"}
+        orca_pair = normalize_row_to_dpo(orca_row)
+        self.assertIsNotNone(orca_pair)
+        self.assertEqual(orca_pair["chosen"][0], {"role": "system", "content": "Be precise."})
+        self.assertEqual(orca_pair["rejected"][2], {"role": "assistant", "content": "5"})
+
+        # 4. A/B winner schema + discovery separation
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dpo_dir = os.path.join(tmpdir, "dpo-pref-pairs")
+            os.makedirs(dpo_dir, exist_ok=True)
+            with open(os.path.join(dpo_dir, "prefs.jsonl"), "w", encoding="utf-8") as f:
+                for i in range(6):
+                    f.write(json.dumps({
+                        "prompt": f"Explain {i}",
+                        "response_a": f"Detailed explanation {i}",
+                        "response_b": f"Vague {i}",
+                        "winner": "model_a",
+                    }) + "\n")
+
+            info = inspect_dataset_dir(dpo_dir)
+            self.assertIsNotNone(info)
+            self.assertTrue(info["has_dpo"])
+            self.assertFalse(info["has_sft"])
+            dpo_manifest = build_dpo_manifest([info])
+            self.assertEqual(len(dpo_manifest["sources"]), 1)
+
+            mixed_dpo = list(mix_sources_weighted(dpo_manifest["sources"], target_stage="dpo", max_samples=5))
+            self.assertEqual(len(mixed_dpo), 5)
+            self.assertIn("chosen", mixed_dpo[0])
+            self.assertIn("rejected", mixed_dpo[0])
+
+        # 5. Verify instruct mix configs and Kaggle notebook parse cleanly
+        for rel in ("configs/kaggle_sft_mix.json", "configs/kaggle_dpo_mix.json"):
+            manifest = load_mix_manifest(os.path.join(ROOT_DIR, rel))
+            self.assertGreaterEqual(len(manifest["sources"]), 2)
+
+        nb_path = os.path.join(ROOT_DIR, "notebooks", "minimind_tpu_instruct_kaggle.ipynb")
+        with open(nb_path, "r", encoding="utf-8") as f:
+            nb = json.load(f)
+        self.assertEqual(nb["nbformat"], 4)
+        self.assertGreaterEqual(len(nb["cells"]), 6)

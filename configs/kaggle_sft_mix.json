@@ -1,13 +1,49 @@
 {
   "repeat_exhausted": true,
-  "notes": "Starter SFT instruction/chat mix covering English chat, Python coding, and Science/Physics QA. Add your Hindi/Odia instruction datasets under /kaggle/input/ or run scripts/discover_kaggle_datasets.py.",
+  "notes": "Multilingual Instruct SFT mix for MiniMind-TPU-Instruct covering English chat, Hindi, Odia, Python programming, Physics, and Science/GK. Combine with local /kaggle/input/ datasets via scripts/discover_kaggle_datasets.py.",
   "sources": [
     {
-      "name": "python_code_alpaca",
+      "name": "en_smoltalk_chat",
+      "path": "HuggingFaceTB/smoltalk",
+      "hf_config": "all",
+      "hf_split": "train",
+      "domain": "en",
+      "weight": 0.30,
+      "repeat": true
+    },
+    {
+      "name": "hi_alpaca_gpt4",
+      "path": "FreedomIntelligence/alpaca-gpt4-hindi",
+      "hf_split": "train",
+      "domain": "hi",
+      "weight": 0.20,
+      "repeat": true
+    },
+    {
+      "name": "or_odia_alpaca",
+      "path": "OdiaGenAI/Odia_Alpaca_instructions_52k",
+      "hf_split": "train",
+      "domain": "or",
+      "weight": 0.15,
+      "repeat": true
+    },
+    {
+      "name": "code_python_alpaca",
       "path": "iamtarun/python_code_instructions_18k_alpaca",
       "hf_split": "train",
       "domain": "code",
-      "weight": 0.35,
+      "weight": 0.15,
+      "repeat": true
+    },
+    {
+      "name": "physics_camel_ai",
+      "path": "camel-ai/physics",
+      "hf_split": "train",
+      "user_field": "message_1",
+      "assistant_field": "message_2",
+      "prefix": "You are a knowledgeable Physics and Science assistant. Explain concepts and derivations clearly.",
+      "domain": "science_gk",
+      "weight": 0.10,
       "repeat": true
     },
     {
@@ -15,14 +51,7 @@
       "path": "allenai/sciq",
       "hf_split": "train",
       "domain": "science_gk",
-      "weight": 0.35,
-      "repeat": true
-    },
-    {
-      "name": "en_mini_chat",
-      "path": "../dataset/sft_t2t_mini.jsonl",
-      "domain": "en",
-      "weight": 0.30,
+      "weight": 0.10,
       "repeat": true
     }
   ]

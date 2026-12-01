@@ -13,6 +13,7 @@ from dataset.kaggle_sources import (
     discover_data_files,
     iter_local_file_rows,
     normalize_row_to_conversations,
+    normalize_row_to_dpo,
     normalize_row_to_text,
 )
 
@@ -66,7 +67,10 @@ def inspect_dataset_dir(ds_dir: str, sample_limit: int = 32):
     texts = []
     sft_hits = 0
     pretrain_hits = 0
+    dpo_hits = 0
     for row in sample_rows:
+        if normalize_row_to_dpo(row):
+            dpo_hits += 1
         t = normalize_row_to_text(row)
         if t:
             texts.append(t)
@@ -74,7 +78,7 @@ def inspect_dataset_dir(ds_dir: str, sample_limit: int = 32):
         if normalize_row_to_conversations(row):
             sft_hits += 1
 
-    if pretrain_hits == 0 and sft_hits == 0:
+    if pretrain_hits == 0 and sft_hits == 0 and dpo_hits == 0:
         return None
 
     name = os.path.basename(os.path.normpath(ds_dir))
@@ -84,34 +88,40 @@ def inspect_dataset_dir(ds_dir: str, sample_limit: int = 32):
         "path": ds_dir,
         "file_count": len(files),
         "domain": domain,
-        "has_pretrain": pretrain_hits > 0,
-        "has_sft": sft_hits > 0,
+        "has_pretrain": pretrain_hits > 0 and dpo_hits == 0,
+        "has_sft": sft_hits > 0 and dpo_hits == 0,
+        "has_dpo": dpo_hits > 0,
         "columns": columns[:12],
     }
 
 
-def build_manifests(entries: list) -> tuple:
-    def _assign_weights(items):
-        by_domain = {}
-        for item in items:
-            by_domain.setdefault(item["domain"], []).append(item)
-        sources = []
-        for dom, group in by_domain.items():
-            dom_weight = DOMAIN_WEIGHTS.get(dom, 0.15)
-            per_src = round(dom_weight / len(group), 4)
-            for item in group:
-                sources.append({
-                    "name": item["name"],
-                    "path": item["path"],
-                    "domain": dom,
-                    "weight": max(per_src, 0.01),
-                    "repeat": True,
-                })
-        return {"repeat_exhausted": True, "sources": sources}
+def build_stage_manifest(items: list) -> dict:
+    by_domain = {}
+    for item in items:
+        by_domain.setdefault(item["domain"], []).append(item)
+    sources = []
+    for dom, group in by_domain.items():
+        dom_weight = DOMAIN_WEIGHTS.get(dom, 0.15)
+        per_src = round(dom_weight / len(group), 4)
+        for item in group:
+            sources.append({
+                "name": item["name"],
+                "path": item["path"],
+                "domain": dom,
+                "weight": max(per_src, 0.01),
+                "repeat": True,
+            })
+    return {"repeat_exhausted": True, "sources": sources}
 
+
+def build_manifests(entries: list) -> tuple:
     pretrain_items = [e for e in entries if e["has_pretrain"]]
     sft_items = [e for e in entries if e["has_sft"]]
-    return _assign_weights(pretrain_items), _assign_weights(sft_items)
+    return build_stage_manifest(pretrain_items), build_stage_manifest(sft_items)
+
+
+def build_dpo_manifest(entries: list) -> dict:
+    return build_stage_manifest([e for e in entries if e.get("has_dpo")])
 
 
 def main():
@@ -137,6 +147,7 @@ def main():
 
     os.makedirs(args.out_dir, exist_ok=True)
     pretrain_manifest, sft_manifest = build_manifests(entries)
+    dpo_manifest = build_dpo_manifest(entries)
 
     pre_path = os.path.join(args.out_dir, "discovered_pretrain_mix.json")
     sft_path = os.path.join(args.out_dir, "discovered_sft_mix.json")
@@ -145,11 +156,22 @@ def main():
     with open(sft_path, "w", encoding="utf-8") as f:
         json.dump(sft_manifest, f, indent=2, ensure_ascii=False)
 
+    dpo_path = None
+    if dpo_manifest["sources"]:
+        dpo_path = os.path.join(args.out_dir, "discovered_dpo_mix.json")
+        with open(dpo_path, "w", encoding="utf-8") as f:
+            json.dump(dpo_manifest, f, indent=2, ensure_ascii=False)
+
     print(f"Discovered {len(entries)} Kaggle datasets under {args.input_dir}:")
     for e in entries:
-        print(f"  - {e['name']:32} | domain={e['domain']:10} | files={e['file_count']:3} | pretrain={e['has_pretrain']} | sft={e['has_sft']}")
+        print(
+            f"  - {e['name']:32} | domain={e['domain']:10} | files={e['file_count']:3} "
+            f"| pretrain={e['has_pretrain']} | sft={e['has_sft']} | dpo={e.get('has_dpo', False)}"
+        )
     print(f"Wrote {pre_path} ({len(pretrain_manifest['sources'])} sources)")
     print(f"Wrote {sft_path} ({len(sft_manifest['sources'])} sources)")
+    if dpo_path:
+        print(f"Wrote {dpo_path} ({len(dpo_manifest['sources'])} sources)")
 
 
 if __name__ == "__main__":

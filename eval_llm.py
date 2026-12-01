@@ -34,9 +34,11 @@ def init_model(args):
 def main():
     parser = argparse.ArgumentParser(description="MiniMind模型推理与对话")
     add_model_args(parser)
-    parser.add_argument('--load_from', default='model', type=str, help="模型加载路径（tokenizer目录=原生torch权重，含config.json=transformers格式）")
+    parser.add_argument('--load_from', default='model', type=str, help="模型加载路径（tokenizer目录=原生torch权重，含config.json=transformers格式或minimind-tpu-instruct目录）")
     parser.add_argument('--save_dir', default='out', type=str, help="模型权重目录")
-    parser.add_argument('--weight', default='full_sft', type=str, help="权重名称前缀（pretrain, full_sft, rlhf, reason, ppo_actor, grpo, spo）")
+    parser.add_argument('--weight', default='full_sft', type=str, help="权重名称前缀（pretrain, full_sft, dpo, minimind_tpu_instruct, reason, ppo_actor, grpo, spo）")
+    parser.add_argument('--prompt_suite', default='multilingual', choices=['multilingual', 'zh', 'en', 'hi', 'or'], help="自动评测提示词集合")
+    parser.add_argument('--system_prompt', default='You are minimind-tpu-instruct, a helpful multilingual AI assistant skilled in English, Hindi, Odia, Coding, Physics, Science, and General Knowledge.', type=str, help="系统提示词（留空则不注入system）")
     parser.add_argument('--lora_weight', default='None', type=str, help="LoRA权重名称（None表示不使用，可选：lora_identity, lora_medical）")
     parser.add_argument('--lora_rank', default=16, type=int, help="LoRA rank，需与训练时一致（默认16）")
     parser.add_argument('--inference_rope_scaling', default=False, action='store_true', help="启用RoPE位置编码外推（4倍，仅解决位置编码问题）")
@@ -49,16 +51,43 @@ def main():
     parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu', type=str, help="运行设备")
     args = parser.parse_args()
     
-    prompts = [
-        '你有什么特长？',
-        '为什么天空是蓝色的',
-        '请用Python写一个计算斐波那契数列的函数',
-        '解释一下"光合作用"的基本过程',
-        '如果明天下雨，我应该如何出门',
-        '比较一下猫和狗作为宠物的优缺点',
-        '解释什么是机器学习',
-        '推荐一些中国的美食'
-    ]
+    prompt_suites = {
+        'multilingual': [
+            'Introduce yourself and explain what tasks you can help with in English.',
+            'Write a clean Python function to check whether an integer is prime, with a short example.',
+            "Explain Newton's second law of motion (F = ma) with a clear step-by-step physics example.",
+            'प्रकाश संश्लेषण (Photosynthesis) क्या है? सरल हिंदी में समझाइए।',
+            'ନିଉଟନଙ୍କ ଗତିର ଦ୍ୱିତୀୟ ନିୟମ ଓଡ଼ିଆରେ ସରଳ ଭାବେ ବୁଝାନ୍ତୁ।',
+            'What are the largest planet in our solar system and the chemical symbol for gold?',
+        ],
+        'en': [
+            'Introduce yourself and list your core strengths.',
+            'Write a Python binary search implementation and state its time complexity.',
+            'Why does ice float on water? Explain the physics briefly.',
+            'What causes seasons on Earth?',
+        ],
+        'hi': [
+            'आप कौन हैं और आप किन विषयों में मदद कर सकते हैं?',
+            'प्रकाश संश्लेषण (Photosynthesis) की प्रक्रिया को सरल हिंदी में समझाइए।',
+            'पायथन (Python) में फिबोनाची श्रृंखला निकालने का फ़ंक्शन लिखिए।',
+        ],
+        'or': [
+            'ଆପଣ କିଏ ଏବଂ କେଉଁ ବିଷୟରେ ସାହାଯ୍ୟ କରିପାରିବେ?',
+            'ନିଉଟନଙ୍କ ଗତିର ଦ୍ୱିତୀୟ ନିୟମ ଓଡ଼ିଆରେ ସରଳ ଭାବେ ବୁଝାନ୍ତୁ।',
+            'ଫୋଟୋସିନ୍ଥେସିସ୍ (ଆଲୋକ ସଂଶ୍ଳେଷଣ) କଣ?',
+        ],
+        'zh': [
+            '你有什么特长？',
+            '为什么天空是蓝色的',
+            '请用Python写一个计算斐波那契数列的函数',
+            '解释一下"光合作用"的基本过程',
+            '如果明天下雨，我应该如何出门',
+            '比较一下猫和狗作为宠物的优缺点',
+            '解释什么是机器学习',
+            '推荐一些中国的美食',
+        ],
+    }
+    prompts = prompt_suites[args.prompt_suite]
     
     conversation = []
     model, tokenizer = init_model(args)
@@ -70,6 +99,8 @@ def main():
         setup_seed(random.randint(0, 31415926))
         if input_mode == 0: print(f'💬: {prompt}')
         conversation = conversation[-args.historys:] if args.historys else []
+        if not conversation and args.system_prompt and 'pretrain' not in args.weight:
+            conversation.append({"role": "system", "content": args.system_prompt})
         conversation.append({"role": "user", "content": prompt})
         if 'pretrain' in args.weight:
             inputs = tokenizer.bos_token + prompt

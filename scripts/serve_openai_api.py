@@ -19,28 +19,29 @@ from pydantic import BaseModel, Field
 from transformers import AutoTokenizer, AutoModelForCausalLM, TextStreamer
 from model.model_minimind import MiniMindConfig, MiniMindForCausalLM
 from model.model_lora import apply_lora, load_lora
+from trainer.trainer_utils import add_model_args, build_config_from_args
 
 warnings.filterwarnings('ignore')
 
 app = FastAPI()
+MODEL_NAME = "minimind-tpu-instruct"
 
 
 def init_model(args):
     tokenizer = AutoTokenizer.from_pretrained(args.load_from)
-    if os.path.basename(os.path.normpath(args.load_from)) == 'model':
-        moe_suffix = '_moe' if args.use_moe else ''
-        ckp = f'../{args.save_dir}/{args.weight}_{args.hidden_size}{moe_suffix}.pth'
-        model = MiniMindForCausalLM(MiniMindConfig(
-            hidden_size=args.hidden_size,
-            num_hidden_layers=args.num_hidden_layers,
-            max_seq_len=args.max_seq_len,
-            use_moe=bool(args.use_moe),
-            inference_rope_scaling=args.inference_rope_scaling
-        ))
+    is_hf_dir = os.path.exists(os.path.join(args.load_from, "config.json"))
+    if not is_hf_dir:
+        lm_config = build_config_from_args(args)
+        if args.vocab_size is None:
+            lm_config.vocab_size = len(tokenizer)
+        lm_config.inference_rope_scaling = args.inference_rope_scaling
+        moe_suffix = '_moe' if lm_config.use_moe else ''
+        ckp = f'../{args.save_dir}/{args.weight}_{lm_config.hidden_size}{moe_suffix}.pth'
+        model = MiniMindForCausalLM(lm_config)
         model.load_state_dict(torch.load(ckp, map_location=device), strict=True)
         if args.lora_weight != 'None':
             apply_lora(model, rank=args.lora_rank)
-            load_lora(model, f'../{args.save_dir}/{args.lora_weight}_{args.hidden_size}{moe_suffix}.pth')
+            load_lora(model, f'../{args.save_dir}/{args.lora_weight}_{lm_config.hidden_size}{moe_suffix}.pth')
     else:
         model = AutoModelForCausalLM.from_pretrained(args.load_from, trust_remote_code=True)
     print(f'MiniMind模型参数量: {sum(p.numel() for p in model.parameters()) / 1e6:.2f} M(illion)')
@@ -199,6 +200,21 @@ def generate_stream_response(messages, temperature, top_p, max_tokens, tools=Non
         yield json.dumps({"error": str(e)})
 
 
+@app.get("/v1/models")
+def list_models():
+    return {
+        "object": "list",
+        "data": [
+            {
+                "id": MODEL_NAME,
+                "object": "model",
+                "created": int(time.time()),
+                "owned_by": "minimind-tpu",
+            }
+        ],
+    }
+
+
 @app.post("/v1/chat/completions")
 def chat_completions(request: ChatRequest):
     try:
@@ -245,7 +261,7 @@ def chat_completions(request: ChatRequest):
                 "id": f"chatcmpl-{int(time.time())}",
                 "object": "chat.completion",
                 "created": int(time.time()),
-                "model": "minimind",
+                "model": MODEL_NAME,
                 "choices": [
                     {
                         "index": 0,
@@ -259,19 +275,20 @@ def chat_completions(request: ChatRequest):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Server for MiniMind")
-    parser.add_argument('--load_from', default='../model', type=str, help="模型加载路径（model=原生torch权重，其他路径=transformers格式）")
+    parser = argparse.ArgumentParser(description="OpenAI-compatible Server for MiniMind-TPU-Instruct")
+    add_model_args(parser)
+    parser.add_argument('--load_from', default='../minimind-tpu-instruct', type=str, help="模型加载路径（含config.json=HF目录如../minimind-tpu-instruct，否则为tokenizer目录+原生torch权重）")
     parser.add_argument('--save_dir', default='out', type=str, help="模型权重目录")
-    parser.add_argument('--weight', default='full_sft', type=str, help="权重名称前缀（pretrain, full_sft, dpo, reason, ppo_actor, grpo, spo）")
+    parser.add_argument('--weight', default='dpo', type=str, help="权重名称前缀（pretrain, full_sft, dpo, minimind_tpu_instruct）")
+    parser.add_argument('--model_name', default='minimind-tpu-instruct', type=str, help="OpenAI /v1/models 暴露的模型名称")
     parser.add_argument('--lora_weight', default='None', type=str, help="LoRA权重名称（None表示不使用，可选：lora_identity, lora_medical）")
     parser.add_argument('--lora_rank', default=16, type=int, help="LoRA rank，需与训练时一致（默认16）")
-    parser.add_argument('--hidden_size', default=768, type=int, help="隐藏层维度")
-    parser.add_argument('--num_hidden_layers', default=8, type=int, help="隐藏层数量")
     parser.add_argument('--max_seq_len', default=8192, type=int, help="最大序列长度")
-    parser.add_argument('--use_moe', default=0, type=int, choices=[0, 1], help="是否使用MoE架构（0=否，1=是）")
     parser.add_argument('--inference_rope_scaling', default=False, action='store_true', help="启用RoPE位置编码外推（4倍，仅解决位置编码问题）")
+    parser.add_argument('--port', default=8998, type=int, help="服务端口")
     parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu', type=str, help="运行设备")
     args = parser.parse_args()
     device = args.device
+    MODEL_NAME = args.model_name
     model, tokenizer = init_model(args)
-    uvicorn.run(app, host="0.0.0.0", port=8998)
+    uvicorn.run(app, host="0.0.0.0", port=args.port)

@@ -173,6 +173,35 @@ class TestModelAndTrainerStaticChecks(unittest.TestCase):
                     with open(full_path, "r", encoding="utf-8") as f:
                         ast.parse(f.read(), filename=full_path)
 
+    def test_train_tpu_supports_dpo_and_instruct_export(self):
+        with open(os.path.join(ROOT_DIR, "trainer", "train_tpu.py"), "r", encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+        defaults_node = next(
+            node.value
+            for node in tree.body
+            if isinstance(node, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "STAGE_DEFAULTS" for t in node.targets)
+        )
+        defaults = ast.literal_eval(defaults_node)
+        self.assertEqual(set(defaults.keys()), {"pretrain", "sft", "dpo"})
+        self.assertEqual(defaults["dpo"]["from_weight"], "full_sft")
+        self.assertLess(defaults["dpo"]["lr"], defaults["sft"]["lr"])
+
+    def test_push_to_hf_bundle_validation(self):
+        from scripts.push_to_hf import validate_hf_bundle
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with self.assertRaises(FileNotFoundError):
+                validate_hf_bundle(tmpdir)
+            for name in ("config.json", "tokenizer.json", "tokenizer_config.json"):
+                with open(os.path.join(tmpdir, name), "w", encoding="utf-8") as f:
+                    f.write("{}")
+            with self.assertRaises(FileNotFoundError):
+                validate_hf_bundle(tmpdir)
+            with open(os.path.join(tmpdir, "model.safetensors"), "wb") as f:
+                f.write(b"0")
+            validate_hf_bundle(tmpdir)
+
 
 @pytest.mark.skipif(not HAS_TORCH, reason="PyTorch not installed in local Windows environment")
 class TestTorchRuntimeChecks(unittest.TestCase):
@@ -226,3 +255,28 @@ class TestTorchRuntimeChecks(unittest.TestCase):
         self.assertIn("lm_head.weight", cleaned)
         guard = SessionBudgetGuard(max_runtime_minutes=0)
         self.assertFalse(guard.should_stop())
+
+    def test_dpo_pair_tensors_and_instruct_artifacts(self):
+        import json
+        from transformers import AutoTokenizer
+        from model.model_minimind import MiniMindConfig
+        from dataset.lm_dataset import build_dpo_pair_tensors
+        from scripts.convert_model import write_instruct_artifacts
+
+        tok = AutoTokenizer.from_pretrained(os.path.join(ROOT_DIR, "model"))
+        bos_id = tok(f"{tok.bos_token}assistant\n", add_special_tokens=False).input_ids
+        eos_id = tok(f"{tok.eos_token}\n", add_special_tokens=False).input_ids
+        chosen = [{"role": "user", "content": "2+2?"}, {"role": "assistant", "content": "4"}]
+        rejected = [{"role": "user", "content": "2+2?"}, {"role": "assistant", "content": "5"}]
+        pair = build_dpo_pair_tensors(chosen, rejected, tok, bos_id, eos_id, seq_len=64)
+        self.assertEqual(pair["x_chosen"].shape, (64,))
+        self.assertEqual(pair["mask_rejected"].shape, (64,))
+        self.assertGreater(int(pair["mask_chosen"].sum()), 0)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = MiniMindConfig(hidden_size=128, num_hidden_layers=2, vocab_size=len(tok))
+            write_instruct_artifacts(tmpdir, cfg, param_count=1_000_000, model_name="minimind-tpu-instruct")
+            with open(os.path.join(tmpdir, "generation_config.json"), "r", encoding="utf-8") as f:
+                gen = json.load(f)
+            self.assertEqual(gen["eos_token_id"], cfg.eos_token_id)
+            self.assertTrue(os.path.exists(os.path.join(tmpdir, "README.md")))

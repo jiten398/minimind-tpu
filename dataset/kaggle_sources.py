@@ -175,10 +175,10 @@ def normalize_row_to_conversations(
             return msgs + [{"role": "user", "content": u}, {"role": "assistant", "content": a}]
         return None
 
-    # Alpaca / Instruction / Science / Physics / GK / Code schemas
-    instr = _first_nonempty(row, ("instruction", "prompt", "question", "query", "problem", "func_documentation_string", "title", "user"))
+    # Alpaca / Instruction / Science / Physics / GK / Code / Camel-AI schemas
+    instr = _first_nonempty(row, ("instruction", "prompt", "question", "query", "problem", "message_1", "func_documentation_string", "title", "user"))
     extra_in = _first_nonempty(row, ("input", "context", "support", "passage", "options", "choices"))
-    ans = _first_nonempty(row, ("output", "response", "completion", "answer", "correct_answer", "solution", "code", "func_code_string", "chosen", "assistant"))
+    ans = _first_nonempty(row, ("output", "response", "completion", "answer", "correct_answer", "solution", "message_2", "code", "func_code_string", "chosen", "assistant"))
     rationale = _first_nonempty(row, ("explanation", "rationale", "exp"))
 
     if instr and ans:
@@ -186,6 +186,88 @@ def normalize_row_to_conversations(
         assistant_msg = f"{ans}\n\n{rationale}" if (rationale and rationale not in ans) else ans
         msgs = [{"role": "system", "content": sys_text}] if sys_text else []
         return msgs + [{"role": "user", "content": user_msg}, {"role": "assistant", "content": assistant_msg}]
+    return None
+
+
+def _build_pair_conversations(
+    prompt_text: str,
+    answer_text: str,
+    sys_text: str = "",
+) -> Optional[List[Dict[str, str]]]:
+    if not prompt_text or not answer_text:
+        return None
+    msgs = [{"role": "system", "content": sys_text}] if sys_text else []
+    msgs.append({"role": "user", "content": prompt_text})
+    msgs.append({"role": "assistant", "content": answer_text})
+    return msgs
+
+
+def normalize_row_to_dpo(
+    row: Dict[str, Any],
+    prompt_field: Optional[str] = None,
+    chosen_field: Optional[str] = None,
+    rejected_field: Optional[str] = None,
+    system_field: Optional[str] = None,
+) -> Optional[Dict[str, List[Dict[str, str]]]]:
+    """Convert diverse HuggingFace/Kaggle preference rows into {'chosen': [...], 'rejected': [...]}."""
+    sys_text = (
+        str(row[system_field]).strip()
+        if (system_field and row.get(system_field))
+        else _first_nonempty(row, ("system", "system_prompt"))
+    )
+
+    raw_chosen = row.get(chosen_field) if chosen_field else None
+    if raw_chosen is None:
+        for key in ("chosen", "accepted", "winner_response"):
+            if row.get(key) is not None:
+                raw_chosen = row.get(key)
+                break
+
+    raw_rejected = row.get(rejected_field) if rejected_field else None
+    if raw_rejected is None:
+        for key in ("rejected", "declined", "loser_response"):
+            if row.get(key) is not None:
+                raw_rejected = row.get(key)
+                break
+
+    # Handle A/B comparison schemas such as response_a / response_b + winner
+    if (raw_chosen is None or raw_rejected is None) and row.get("response_a") and row.get("response_b"):
+        winner = str(row.get("winner") or row.get("label") or "").strip().lower()
+        if winner in ("a", "model_a", "1", "0"):
+            raw_chosen, raw_rejected = row.get("response_a"), row.get("response_b")
+        elif winner in ("b", "model_b", "2"):
+            raw_chosen, raw_rejected = row.get("response_b"), row.get("response_a")
+
+    if raw_chosen is None or raw_rejected is None:
+        return None
+
+    chosen_convs = normalize_conversations(raw_chosen) if not isinstance(raw_chosen, str) or raw_chosen.lstrip().startswith("[") else None
+    rejected_convs = normalize_conversations(raw_rejected) if not isinstance(raw_rejected, str) or raw_rejected.lstrip().startswith("[") else None
+
+    if chosen_convs and rejected_convs:
+        if sys_text:
+            if chosen_convs[0].get("role") != "system":
+                chosen_convs = [{"role": "system", "content": sys_text}] + chosen_convs
+            if rejected_convs[0].get("role") != "system":
+                rejected_convs = [{"role": "system", "content": sys_text}] + rejected_convs
+        return {"chosen": chosen_convs, "rejected": rejected_convs}
+
+    prompt_text = (
+        str(row[prompt_field]).strip()
+        if (prompt_field and row.get(prompt_field) is not None)
+        else _first_nonempty(row, ("prompt", "question", "instruction", "query", "input"))
+    )
+    if not prompt_field and prompt_text:
+        extra_ctx = _first_nonempty(row, ("context",))
+        if extra_ctx and extra_ctx not in prompt_text:
+            prompt_text = f"{prompt_text}\n\n{extra_ctx}"
+    chosen_str = raw_chosen if isinstance(raw_chosen, str) else ""
+    rejected_str = raw_rejected if isinstance(raw_rejected, str) else ""
+
+    c_msgs = _build_pair_conversations(prompt_text, chosen_str.strip(), sys_text=sys_text)
+    r_msgs = _build_pair_conversations(prompt_text, rejected_str.strip(), sys_text=sys_text)
+    if c_msgs and r_msgs:
+        return {"chosen": c_msgs, "rejected": r_msgs}
     return None
 
 
@@ -294,11 +376,14 @@ def iter_normalized_source(
     worker_id: int = 0,
     num_workers: int = 1,
 ) -> Iterator[Dict[str, Any]]:
-    """Yield normalized {'text': ...} or {'conversations': ...} dicts for a source."""
+    """Yield normalized pretrain, sft, or dpo dicts for a source."""
     text_field = source.get("text_field")
     user_field = source.get("user_field")
     assistant_field = source.get("assistant_field")
     system_field = source.get("system_field")
+    prompt_field = source.get("prompt_field")
+    chosen_field = source.get("chosen_field")
+    rejected_field = source.get("rejected_field")
     prefix = source.get("prefix", "")
 
     for row in iter_source_rows(source, worker_id=worker_id, num_workers=num_workers):
@@ -308,6 +393,22 @@ def iter_normalized_source(
                 if prefix and convs[0]["role"] != "system":
                     convs = [{"role": "system", "content": prefix}] + convs
                 yield {"conversations": convs, "_source": source.get("name", source["path"])}
+        elif target_stage == "dpo":
+            pair = normalize_row_to_dpo(
+                row,
+                prompt_field=prompt_field,
+                chosen_field=chosen_field,
+                rejected_field=rejected_field,
+                system_field=system_field,
+            )
+            if pair:
+                if prefix:
+                    if pair["chosen"][0]["role"] != "system":
+                        pair["chosen"] = [{"role": "system", "content": prefix}] + pair["chosen"]
+                    if pair["rejected"][0]["role"] != "system":
+                        pair["rejected"] = [{"role": "system", "content": prefix}] + pair["rejected"]
+                pair["_source"] = source.get("name", source["path"])
+                yield pair
         else:
             text = normalize_row_to_text(row, text_field=text_field)
             if text:

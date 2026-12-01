@@ -31,6 +31,12 @@
 
 </div>
 
+> **🚀 MiniMind-TPU-Instruct (`1b-tpu`, Kaggle TPU `v5e-8`)**:
+> This fork adds a complete **PyTorch/XLA SPMD + FSDPv2** training, alignment (`Pretrain -> SFT -> DPO`), and HuggingFace export pipeline for **`minimind-tpu-instruct`** covering **English, Hindi (हिन्दी), Odia (ଓଡ଼ିଆ), Python programming, Physics, Science, and General Knowledge**:
+> - [📘 End-to-End `minimind-tpu-instruct` Guide](./docs/minimind_tpu_instruct.md)
+> - [⚡ Kaggle TPU `v5e-8` Architecture & Speed Guide](./docs/kaggle_tpu_v5e.md) | [🌍 Multilingual Dataset & Tokenizer Guide](./docs/kaggle_multilingual_datasets.md)
+> - [📓 Kaggle TPU Notebook](./notebooks/minimind_tpu_instruct_kaggle.ipynb) | One-command pipeline: `bash scripts/run_instruct_pipeline.sh`
+
 * This open-source project aims to train MiniMind, an ultra-small language model with about 64M parameters, entirely from scratch with only about RMB 3 in cost and 2 hours of training time.
 * The MiniMind series is intentionally lightweight. The smallest model on the main branch is about $\frac{1}{2700}$ the size of GPT-3, making full training and reproduction feasible even on ordinary personal GPUs.
 * The project provides a minimalist model architecture and an end-to-end LLM training pipeline, covering MoE, data cleaning, pretraining, Supervised Fine-Tuning (SFT), LoRA, RLHF (DPO), RLAIF (PPO / GRPO / CISPO), Tool Use, Agentic RL, Adaptive Thinking, and Model Distillation.

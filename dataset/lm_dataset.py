@@ -45,6 +45,45 @@ def post_processing_chat(prompt_content, empty_think_ratio=0.2, remove_empty_thi
             prompt_content = prompt_content.replace('<think>\n\n</think>\n\n', '')
     return prompt_content
 
+def format_chat_prompt(conversations, tokenizer):
+    messages = []
+    tools = None
+    for message in conversations:
+        message = dict(message)
+        if message.get("role") == "system" and message.get("tools"):
+            tools = json.loads(message["tools"]) if isinstance(message["tools"], str) else message["tools"]
+        if message.get("tool_calls") and isinstance(message["tool_calls"], str):
+            message["tool_calls"] = json.loads(message["tool_calls"])
+        messages.append(message)
+    return tokenizer.apply_chat_template(
+        messages,
+        tokenize=False,
+        add_generation_prompt=False,
+        tools=tools,
+    )
+
+
+def build_assistant_mask(input_ids, bos_id, eos_id, max_length=None, keep_tokens=False):
+    """Build assistant-only mask (token IDs / -100 if keep_tokens=True, else 1 / 0)."""
+    limit = len(input_ids) if max_length is None else min(len(input_ids), max_length)
+    result = [-100 if keep_tokens else 0] * len(input_ids)
+    i = 0
+    while i < len(input_ids):
+        if input_ids[i:i + len(bos_id)] == bos_id:
+            start = i + len(bos_id)
+            end = start
+            while end < len(input_ids):
+                if input_ids[end:end + len(eos_id)] == eos_id:
+                    break
+                end += 1
+            for j in range(start, min(end + len(eos_id), limit)):
+                result[j] = input_ids[j] if keep_tokens else 1
+            i = end + len(eos_id) if end < len(input_ids) else len(input_ids)
+        else:
+            i += 1
+    return result
+
+
 class PretrainDataset(Dataset):
     def __init__(self, data_path, tokenizer, max_length=512):
         super().__init__()
@@ -80,39 +119,12 @@ class SFTDataset(Dataset):
         return len(self.samples)
 
     def create_chat_prompt(self, conversations):
-        messages = []
-        tools = None
-        for message in conversations:
-            message = dict(message)
-            if message.get("role") == "system" and message.get("tools"):
-                tools = json.loads(message["tools"]) if isinstance(message["tools"], str) else message["tools"]
-            if message.get("tool_calls") and isinstance(message["tool_calls"], str):
-                message["tool_calls"] = json.loads(message["tool_calls"])
-            messages.append(message)
-        return self.tokenizer.apply_chat_template(
-            messages,
-            tokenize=False,
-            add_generation_prompt=False,
-            tools=tools
-        )
+        return format_chat_prompt(conversations, self.tokenizer)
 
     def generate_labels(self, input_ids):
-        labels = [-100] * len(input_ids)
-        i = 0
-        while i < len(input_ids):
-            if input_ids[i:i + len(self.bos_id)] == self.bos_id:
-                start = i + len(self.bos_id)
-                end = start
-                while end < len(input_ids):
-                    if input_ids[end:end + len(self.eos_id)] == self.eos_id:
-                        break
-                    end += 1
-                for j in range(start, min(end + len(self.eos_id), self.max_length)):
-                    labels[j] = input_ids[j]
-                i = end + len(self.eos_id) if end < len(input_ids) else len(input_ids)
-            else:
-                i += 1
-        return labels
+        return build_assistant_mask(
+            input_ids, self.bos_id, self.eos_id, max_length=self.max_length, keep_tokens=True
+        )
 
     def __getitem__(self, index):
         sample = self.samples[index]
@@ -186,22 +198,9 @@ class DPODataset(Dataset):
         }
 
     def generate_loss_mask(self, input_ids):
-        loss_mask = [0] * len(input_ids)
-        i = 0
-        while i < len(input_ids):
-            if input_ids[i:i + len(self.bos_id)] == self.bos_id:
-                start = i + len(self.bos_id)
-                end = start
-                while end < len(input_ids):
-                    if input_ids[end:end + len(self.eos_id)] == self.eos_id:
-                        break
-                    end += 1
-                for j in range(start, min(end + len(self.eos_id), self.max_length)):
-                    loss_mask[j] = 1
-                i = end + len(self.eos_id) if end < len(input_ids) else len(input_ids)
-            else:
-                i += 1
-        return loss_mask
+        return build_assistant_mask(
+            input_ids, self.bos_id, self.eos_id, max_length=self.max_length, keep_tokens=False
+        )
 
 
 class RLAIFDataset(Dataset):
@@ -266,39 +265,41 @@ class AgentRLDataset(Dataset):
 
 def build_sft_tokens_and_labels(conversations, tokenizer, bos_id, eos_id, max_length):
     conversations = pre_processing_chat(conversations)
-    messages = []
-    tools = None
-    for message in conversations:
-        message = dict(message)
-        if message.get("role") == "system" and message.get("tools"):
-            tools = json.loads(message["tools"]) if isinstance(message["tools"], str) else message["tools"]
-        if message.get("tool_calls") and isinstance(message["tool_calls"], str):
-            message["tool_calls"] = json.loads(message["tool_calls"])
-        messages.append(message)
-    prompt = tokenizer.apply_chat_template(
-        messages,
-        tokenize=False,
-        add_generation_prompt=False,
-        tools=tools
-    )
+    prompt = format_chat_prompt(conversations, tokenizer)
     prompt = post_processing_chat(prompt)
     input_ids = tokenizer(prompt).input_ids[:max_length]
-    labels = [-100] * len(input_ids)
-    i = 0
-    while i < len(input_ids):
-        if input_ids[i:i + len(bos_id)] == bos_id:
-            start = i + len(bos_id)
-            end = start
-            while end < len(input_ids):
-                if input_ids[end:end + len(eos_id)] == eos_id:
-                    break
-                end += 1
-            for j in range(start, min(end + len(eos_id), len(input_ids))):
-                labels[j] = input_ids[j]
-            i = end + len(eos_id) if end < len(input_ids) else len(input_ids)
-        else:
-            i += 1
+    labels = build_assistant_mask(input_ids, bos_id, eos_id, keep_tokens=True)
     return input_ids, labels
+
+
+def build_dpo_pair_tensors(chosen, rejected, tokenizer, bos_id, eos_id, seq_len):
+    """Encode a chosen/rejected DPO pair into exact (seq_len,) tensors for static XLA execution."""
+    enc_len = seq_len + 1
+    pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
+    remove_empty_think = random.random() > 0.2
+
+    def _encode_side(messages):
+        prompt = format_chat_prompt(messages, tokenizer)
+        prompt = post_processing_chat(prompt, remove_empty_think=remove_empty_think)
+        ids = tokenizer(prompt, add_special_tokens=False).input_ids[:enc_len]
+        if len(ids) < enc_len:
+            ids = ids + [pad_id] * (enc_len - len(ids))
+        mask = build_assistant_mask(ids, bos_id, eos_id, max_length=enc_len, keep_tokens=False)
+        x = torch.tensor(ids[:-1], dtype=torch.long)
+        y = torch.tensor(ids[1:], dtype=torch.long)
+        m = torch.tensor(mask[1:], dtype=torch.long)
+        return x, y, m
+
+    xc, yc, mc = _encode_side(chosen)
+    xr, yr, mr = _encode_side(rejected)
+    return {
+        "x_chosen": xc,
+        "y_chosen": yc,
+        "mask_chosen": mc,
+        "x_rejected": xr,
+        "y_rejected": yr,
+        "mask_rejected": mr,
+    }
 
 
 class PackedPretrainDataset(Dataset):
@@ -416,6 +417,29 @@ class MemmapPackedDataset(Dataset):
         )
 
 
+def _iter_normalized_stream(source, stage, text_field="text", hf_split="train", hf_config=None, mix_config=None, seed=42, repeat_exhausted=True, worker_id=0, num_workers=1):
+    """Shared raw stream helper for local files, Kaggle dirs, HuggingFace datasets, and weighted mix JSONs."""
+    if mix_config is not None or (isinstance(source, str) and is_mix_manifest(source)):
+        manifest = mix_config if isinstance(mix_config, dict) else load_mix_manifest(mix_config or source)
+        yield from mix_sources_weighted(
+            manifest["sources"],
+            target_stage=stage,
+            seed=seed,
+            worker_id=worker_id,
+            num_workers=num_workers,
+            repeat_exhausted=bool(manifest.get("repeat_exhausted", repeat_exhausted)),
+        )
+        return
+
+    src_cfg = {
+        "path": source,
+        "hf_config": hf_config,
+        "hf_split": hf_split,
+        "text_field": text_field,
+    }
+    yield from iter_normalized_source(src_cfg, target_stage=stage, worker_id=worker_id, num_workers=num_workers)
+
+
 class StreamingPackedIterableDataset(IterableDataset):
     """Streaming packed dataset for large Kaggle files, mix manifests, or HuggingFace datasets."""
 
@@ -451,25 +475,18 @@ class StreamingPackedIterableDataset(IterableDataset):
         self.eos_id = tokenizer(f'{tokenizer.eos_token}\n', add_special_tokens=False).input_ids
 
     def _raw_stream(self, worker_id: int, num_workers: int):
-        if self.mix_config is not None or (isinstance(self.source, str) and is_mix_manifest(self.source)):
-            manifest = self.mix_config if isinstance(self.mix_config, dict) else load_mix_manifest(self.mix_config or self.source)
-            yield from mix_sources_weighted(
-                manifest["sources"],
-                target_stage=self.stage,
-                seed=self.seed,
-                worker_id=worker_id,
-                num_workers=num_workers,
-                repeat_exhausted=bool(manifest.get("repeat_exhausted", self.repeat_exhausted)),
-            )
-            return
-
-        src_cfg = {
-            "path": self.source,
-            "hf_config": self.hf_config,
-            "hf_split": self.hf_split,
-            "text_field": self.text_field,
-        }
-        yield from iter_normalized_source(src_cfg, target_stage=self.stage, worker_id=worker_id, num_workers=num_workers)
+        yield from _iter_normalized_stream(
+            source=self.source,
+            stage=self.stage,
+            text_field=self.text_field,
+            hf_split=self.hf_split,
+            hf_config=self.hf_config,
+            mix_config=self.mix_config,
+            seed=self.seed,
+            repeat_exhausted=self.repeat_exhausted,
+            worker_id=worker_id,
+            num_workers=num_workers,
+        )
 
     def _doc_iter(self, worker_id: int, num_workers: int):
         bos = self.tokenizer.bos_token_id
@@ -518,6 +535,88 @@ class StreamingPackedIterableDataset(IterableDataset):
                 torch.from_numpy(pos.astype(np.int32)),
                 torch.from_numpy(seg.astype(np.int32)),
             )
+
+
+class NormalizedDPODataset(Dataset):
+    """Map-style normalized preference dataset yielding static-shape (seq_len,) DPO pairs."""
+
+    def __init__(self, source, tokenizer, seq_len=2048):
+        super().__init__()
+        self.tokenizer = tokenizer
+        self.seq_len = seq_len
+        self.bos_id = tokenizer(f'{tokenizer.bos_token}assistant\n', add_special_tokens=False).input_ids
+        self.eos_id = tokenizer(f'{tokenizer.eos_token}\n', add_special_tokens=False).input_ids
+        src_cfg = {"path": source}
+        self.samples = list(iter_normalized_source(src_cfg, target_stage="dpo"))
+
+    def __len__(self):
+        return len(self.samples)
+
+    def __getitem__(self, index):
+        sample = self.samples[index]
+        return build_dpo_pair_tensors(
+            sample["chosen"], sample["rejected"], self.tokenizer, self.bos_id, self.eos_id, self.seq_len
+        )
+
+
+class StreamingDPODataset(IterableDataset):
+    """Streaming preference dataset for HuggingFace, mix manifests, or large Kaggle preference files."""
+
+    def __init__(
+        self,
+        source,
+        tokenizer,
+        seq_len=2048,
+        hf_split="train",
+        hf_config=None,
+        skip_samples=0,
+        mix_config=None,
+        seed=42,
+        repeat_exhausted=True,
+    ):
+        super().__init__()
+        self.source = source
+        self.tokenizer = tokenizer
+        self.seq_len = seq_len
+        self.hf_split = hf_split
+        self.hf_config = hf_config
+        self.skip_samples = skip_samples
+        self.mix_config = mix_config
+        self.seed = seed
+        self.repeat_exhausted = repeat_exhausted
+        self.bos_id = tokenizer(f'{tokenizer.bos_token}assistant\n', add_special_tokens=False).input_ids
+        self.eos_id = tokenizer(f'{tokenizer.eos_token}\n', add_special_tokens=False).input_ids
+
+    def __iter__(self):
+        worker_info = get_worker_info()
+        worker_id = worker_info.id if worker_info is not None else 0
+        num_workers = worker_info.num_workers if worker_info is not None else 1
+        skipped = 0
+        target_skip = (self.skip_samples + num_workers - 1 - worker_id) // num_workers if self.skip_samples > 0 else 0
+
+        for sample in _iter_normalized_stream(
+            source=self.source,
+            stage="dpo",
+            hf_split=self.hf_split,
+            hf_config=self.hf_config,
+            mix_config=self.mix_config,
+            seed=self.seed,
+            repeat_exhausted=self.repeat_exhausted,
+            worker_id=worker_id,
+            num_workers=num_workers,
+        ):
+            chosen, rejected = sample.get("chosen"), sample.get("rejected")
+            if not chosen or not rejected:
+                continue
+            pair = build_dpo_pair_tensors(
+                chosen, rejected, self.tokenizer, self.bos_id, self.eos_id, self.seq_len
+            )
+            if pair["mask_chosen"].sum() == 0 and pair["mask_rejected"].sum() == 0:
+                continue
+            if skipped < target_skip:
+                skipped += 1
+                continue
+            yield pair
 
 
 if __name__ == "__main__":

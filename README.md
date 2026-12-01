@@ -31,6 +31,12 @@
 
 </div>
 
+> **🚀 MiniMind-TPU-Instruct (`1b-tpu`, Kaggle TPU `v5e-8`)**:
+> 本分支新增了面向 **Kaggle TPU v5e-8**（PyTorch/XLA SPMD + FSDPv2）的多语种指令微调与对齐完整流水线 `minimind-tpu-instruct`（支持 **English / हिन्दी / ଓଡ଼ିଆ / Python / Physics / Science & GK**）：
+> - [📘 `minimind-tpu-instruct` 全流程训练与导出指南](./docs/minimind_tpu_instruct.md)
+> - [⚡ Kaggle TPU v5e-8 性能优化说明](./docs/kaggle_tpu_v5e.md) | [🌍 多语种数据集与分词指南](./docs/kaggle_multilingual_datasets.md)
+> - [📓 Kaggle TPU Instruct Notebook](./notebooks/minimind_tpu_instruct_kaggle.ipynb) | 一键脚本: `bash scripts/run_instruct_pipeline.sh`
+
 * 此开源项目旨在完全从 0 开始，仅用 3 块钱成本与 2 小时训练时间，即可训练出规模约为 64M 的超小语言模型 MiniMind。
 * MiniMind 系列极其轻量，主线最小版本体积约为 GPT-3 的 $\frac{1}{2700}$，力求让普通个人 GPU 也能快速完成训练与复现。
 * 项目同时开源了大模型的极简结构与完整训练链路，覆盖 MoE、数据清洗、预训练（Pretrain）、监督微调（SFT）、LoRA、RLHF（DPO）、RLAIF（PPO / GRPO / CISPO）、Tool Use、Agentic RL、自适应思考与模型蒸馏等全过程代码。
