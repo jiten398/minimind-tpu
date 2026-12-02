@@ -98,8 +98,9 @@ def create_spmd_mesh(tp_size: int = 1):
 
 def probe_pallas_flash_attention(config, device) -> str:
     """Verify Pallas flash_attention works on the active TPU; fall back safely to SDPA."""
-    if getattr(config, "attn_implementation", "auto") != "auto":
-        return config.attn_implementation
+    requested = getattr(config, "tpu_attn_implementation", None) or getattr(config, "attn_implementation", "auto")
+    if requested != "auto":
+        return requested
     if getattr(device, "type", str(device)) != "xla":
         return "sdpa"
     if config.head_dim % 128 != 0:
@@ -120,7 +121,9 @@ def probe_pallas_flash_attention(config, device) -> str:
 
 
 def set_model_attn_impl(model, attn_impl: str) -> None:
-    model.config.attn_implementation = attn_impl
+    from model.model_minimind import normalize_attention_config
+
+    normalize_attention_config(model.config, attn_impl)
     for module in model.modules():
         if hasattr(module, "attn_impl"):
             module.attn_impl = attn_impl

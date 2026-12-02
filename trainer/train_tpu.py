@@ -311,8 +311,10 @@ def main():
     os.makedirs(args.save_dir, exist_ok=True)
 
     # Probe Pallas FlashAttention once before building/wrapping model.
+    from model.model_minimind import normalize_attention_config
+
     attn_impl = probe_pallas_flash_attention(lm_config, device)
-    lm_config.attn_implementation = attn_impl
+    normalize_attention_config(lm_config, attn_impl)
 
     weight_path = _resolve_weight_path(args.save_dir, resolved_from, lm_config)
     model, use_dcp, use_ckpt = _init_tpu_model(

@@ -50,7 +50,7 @@ def add_model_args(parser):
 
 def build_config_from_args(args) -> MiniMindConfig:
     """Build MiniMindConfig from preset (if specified) plus explicit CLI overrides."""
-    overrides = {"attn_implementation": getattr(args, "attn_implementation", "auto")}
+    overrides = {"tpu_attn_implementation": getattr(args, "attn_implementation", "auto")}
     for field in ("num_attention_heads", "num_key_value_heads", "intermediate_size", "vocab_size"):
         val = getattr(args, field, None)
         if val is not None:

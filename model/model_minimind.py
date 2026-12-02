@@ -38,10 +38,50 @@ MODEL_PRESETS["1b"] = MODEL_PRESETS["1b-tpu"]
 # 🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏
 #                                     MiniMind Config
 # 🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏
+_VALID_MM_ATTN_IMPLS = ("auto", "pallas_flash", "sdpa", "eager")
+_VALID_HF_ATTN_IMPLS = ("eager", "sdpa")
+
+
+def normalize_attention_config(config: "MiniMindConfig", attn_impl: str = None) -> str:
+    """Sync MiniMind's runtime selector (`tpu_attn_implementation`) and HF's internal `_attn_implementation`."""
+    raw_hf = getattr(config, "_attn_implementation_internal", None) or getattr(config, "_attn_implementation", None)
+    cfg_dict = getattr(config, "__dict__", {})
+    raw_pub = cfg_dict.get("attn_implementation")
+
+    resolved = attn_impl
+    if resolved is None:
+        if raw_pub in _VALID_MM_ATTN_IMPLS:
+            resolved = raw_pub
+        elif raw_hf == "eager":
+            # Respect explicit HF eager override (e.g. from_pretrained(..., attn_implementation="eager")).
+            resolved = "eager"
+        else:
+            resolved = getattr(config, "tpu_attn_implementation", None) or raw_hf
+
+    if resolved not in _VALID_MM_ATTN_IMPLS:
+        resolved = "auto" if getattr(config, "flash_attn", True) else "eager"
+
+    config.tpu_attn_implementation = resolved
+    hf_attn = "eager" if (resolved == "eager" or not getattr(config, "flash_attn", True)) else "sdpa"
+    if attn_impl is None and raw_hf in _VALID_HF_ATTN_IMPLS and resolved != "eager":
+        hf_attn = raw_hf
+    config._attn_implementation = hf_attn
+    cfg_dict.pop("attn_implementation", None)
+    return resolved
+
+
 class MiniMindConfig(PretrainedConfig):
     model_type = "minimind"
     def __init__(self, hidden_size=768, num_hidden_layers=8, use_moe=False, **kwargs):
-        super().__init__(**kwargs)
+        # Extract custom TPU selectors before PretrainedConfig.__init__ so HF only sees valid kernels.
+        requested_attn = kwargs.pop("attn_implementation", None)
+        tpu_attn = kwargs.pop("tpu_attn_implementation", None)
+        flash_attn = kwargs.get("flash_attn", True)
+        resolved_tpu_attn = requested_attn or tpu_attn or ("auto" if flash_attn else "eager")
+        if resolved_tpu_attn not in _VALID_MM_ATTN_IMPLS:
+            resolved_tpu_attn = "auto" if flash_attn else "eager"
+        hf_attn = requested_attn if requested_attn in _VALID_HF_ATTN_IMPLS else ("sdpa" if flash_attn else "eager")
+        super().__init__(attn_implementation=hf_attn, **kwargs)
         self.hidden_size = hidden_size
         self.num_hidden_layers = num_hidden_layers
         self.use_moe = use_moe
@@ -49,8 +89,8 @@ class MiniMindConfig(PretrainedConfig):
         self.vocab_size = kwargs.get("vocab_size", 6400)
         self.bos_token_id = kwargs.get("bos_token_id", 1)
         self.eos_token_id = kwargs.get("eos_token_id", 2)
-        self.flash_attn = kwargs.get("flash_attn", True)
-        self.attn_implementation = kwargs.get("attn_implementation", "auto")
+        self.flash_attn = flash_attn
+        self.tpu_attn_implementation = resolved_tpu_attn
         self.num_attention_heads = kwargs.get("num_attention_heads", 8)
         self.num_key_value_heads = kwargs.get("num_key_value_heads", 4)
         self.head_dim = kwargs.get("head_dim", self.hidden_size // self.num_attention_heads)
@@ -149,7 +189,7 @@ class Attention(nn.Module):
         self.resid_dropout = nn.Dropout(config.dropout)
         self.dropout = config.dropout
         self.flash = hasattr(torch.nn.functional, 'scaled_dot_product_attention') and config.flash_attn
-        self.attn_impl = getattr(config, "attn_implementation", "auto")
+        self.attn_impl = normalize_attention_config(config)
 
     def _can_use_pallas_flash(self, xq, seq_len, past_key_value, attention_mask):
         if _xla_flash_attention is None or xq.device.type != "xla":
@@ -362,9 +402,11 @@ class MiniMindModel(nn.Module):
 
 class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
     config_class = MiniMindConfig
+    _supports_sdpa = True
     _tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
     def __init__(self, config: MiniMindConfig = None):
         self.config = config or MiniMindConfig()
+        normalize_attention_config(self.config)
         super().__init__(self.config)
         self.model = MiniMindModel(self.config)
         self.lm_head = nn.Linear(self.config.hidden_size, self.config.vocab_size, bias=False)
