@@ -24,9 +24,9 @@ It covers **English conversation**, **Hindi (हिन्दी)**, **Odia (ଓ�
 Or open [notebooks/minimind_tpu_instruct_kaggle.ipynb](../notebooks/minimind_tpu_instruct_kaggle.ipynb) directly in Kaggle (set **Accelerator -> TPU VM v5e-8** and **Internet -> ON**):
 
 ```bash
-# If PyTorch/XLA is not preinstalled in the notebook environment:
-pip install -q "torch==2.8.0" "torch_xla[tpu]==2.8.0" -f https://storage.googleapis.com/libtpu-releases/index.html
-pip install -q -r requirements-tpu.txt
+# If PyTorch/XLA is not healthy in the notebook environment (uses slim +cpu wheel):
+pip install -q --no-cache-dir "torch==2.8.0+cpu" "torch_xla[tpu]==2.8.0" --extra-index-url https://download.pytorch.org/whl/cpu -f https://storage.googleapis.com/libtpu-releases/index.html
+pip install -q --no-cache-dir -r requirements-tpu.txt
 
 # Run Pretrain -> SFT -> DPO -> Export HF bundle (/kaggle/working/minimind-tpu-instruct)
 bash scripts/run_instruct_pipeline.sh

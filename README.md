@@ -73,9 +73,13 @@ You can run the interactive notebook directly on Kaggle using **Accelerator: TPU
 Enable **Accelerator: TPU VM v5e-8** and **Internet: ON** in Kaggle Session options (or attach dependencies offline). Some TPU VM images ship only JAX without `torch_xla` preinstalled; install matching `torch` + `torch_xla[tpu]` if missing, then install lightweight repo dependencies:
 
 ```bash
-python -c "import torch_xla" 2>/dev/null || \
-  pip install -q "torch==2.8.0" "torch_xla[tpu]==2.8.0" -f https://storage.googleapis.com/libtpu-releases/index.html
-pip install -q -r requirements-tpu.txt
+python -c "import torch, torch_xla" 2>/dev/null || (
+  rm -rf /usr/local/lib/python*/dist-packages/~* && \
+  pip install -q --no-cache-dir "torch==2.8.0+cpu" "torch_xla[tpu]==2.8.0" \
+    --extra-index-url https://download.pytorch.org/whl/cpu \
+    -f https://storage.googleapis.com/libtpu-releases/index.html
+)
+pip install -q --no-cache-dir -r requirements-tpu.txt
 ```
 
 ### 2. Run the Full Pipeline (or Fast 64M Smoke Test)

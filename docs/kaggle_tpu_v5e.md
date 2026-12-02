@@ -30,13 +30,16 @@ This repository is optimized for **Kaggle TPU v5e-8** (`8` chips, `128 GiB` tota
 Select **Accelerator: TPU VM v5e-8** and toggle **Internet: ON** in Kaggle Notebook Session options, then run:
 
 ```bash
-# Install PyTorch/XLA for TPU if not already present in your Python environment
-python -c "import torch_xla" 2>/dev/null || \
-  pip install -q "torch==2.8.0" "torch_xla[tpu]==2.8.0" \
+# Install slim CPU PyTorch + PyTorch/XLA for TPU if not healthy (avoids ~2.5GB CUDA bloat on container disk)
+python -c "import torch, torch_xla" 2>/dev/null || (
+  rm -rf /usr/local/lib/python*/dist-packages/~* && \
+  pip install -q --no-cache-dir "torch==2.8.0+cpu" "torch_xla[tpu]==2.8.0" \
+    --extra-index-url https://download.pytorch.org/whl/cpu \
     -f https://storage.googleapis.com/libtpu-releases/index.html
+)
 
 # Install lightweight dataset/tokenizer/export dependencies
-pip install -q -r requirements-tpu.txt
+pip install -q --no-cache-dir -r requirements-tpu.txt
 ```
 
 *(Optional, for Pallas FlashAttention if not preinstalled on your Kaggle VM image:)*
