@@ -27,10 +27,15 @@ This repository is optimized for **Kaggle TPU v5e-8** (`8` chips, `128 GiB` tota
 
 ## 2. Kaggle Notebook Setup
 
-Select **Accelerator: TPU v5e-8** in Kaggle Notebook settings, then run:
+Select **Accelerator: TPU VM v5e-8** and toggle **Internet: ON** in Kaggle Notebook Session options, then run:
 
 ```bash
-# Install lightweight deps WITHOUT overwriting Kaggle's preinstalled torch / torch_xla
+# Install PyTorch/XLA for TPU if not already present in your Python environment
+python -c "import torch_xla" 2>/dev/null || \
+  pip install -q "torch==2.8.0" "torch_xla[tpu]==2.8.0" \
+    -f https://storage.googleapis.com/libtpu-releases/index.html
+
+# Install lightweight dataset/tokenizer/export dependencies
 pip install -q -r requirements-tpu.txt
 ```
 

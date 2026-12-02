@@ -68,11 +68,13 @@ All core matrix dimensions in `1b-tpu` (`hidden_size`, `head_dim`, `intermediate
 You can run the interactive notebook directly on Kaggle using **Accelerator: TPU VM v5e-8**:
 - **[notebooks/minimind_tpu_instruct_kaggle.ipynb](./notebooks/minimind_tpu_instruct_kaggle.ipynb)**
 
-### 1. Install Lightweight Dependencies
+### 1. Install PyTorch/XLA & Dependencies
 
-Kaggle TPU VMs preinstall matching `torch`, `torch_xla`, and `libtpu`. Install repository packages **without** upgrading PyTorch/XLA:
+Enable **Accelerator: TPU VM v5e-8** and **Internet: ON** in Kaggle Session options (or attach dependencies offline). Some TPU VM images ship only JAX without `torch_xla` preinstalled; install matching `torch` + `torch_xla[tpu]` if missing, then install lightweight repo dependencies:
 
 ```bash
+python -c "import torch_xla" 2>/dev/null || \
+  pip install -q "torch==2.8.0" "torch_xla[tpu]==2.8.0" -f https://storage.googleapis.com/libtpu-releases/index.html
 pip install -q -r requirements-tpu.txt
 ```
 

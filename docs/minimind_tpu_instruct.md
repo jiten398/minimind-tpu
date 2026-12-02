@@ -21,9 +21,11 @@ It covers **English conversation**, **Hindi (हिन्दी)**, **Odia (ଓ�
 
 ## 2. One-Command Training Pipeline (Kaggle `TPU v5e-8`)
 
-Or open [notebooks/minimind_tpu_instruct_kaggle.ipynb](../notebooks/minimind_tpu_instruct_kaggle.ipynb) directly in Kaggle!
+Or open [notebooks/minimind_tpu_instruct_kaggle.ipynb](../notebooks/minimind_tpu_instruct_kaggle.ipynb) directly in Kaggle (set **Accelerator -> TPU VM v5e-8** and **Internet -> ON**):
 
 ```bash
+# If PyTorch/XLA is not preinstalled in the notebook environment:
+pip install -q "torch==2.8.0" "torch_xla[tpu]==2.8.0" -f https://storage.googleapis.com/libtpu-releases/index.html
 pip install -q -r requirements-tpu.txt
 
 # Run Pretrain -> SFT -> DPO -> Export HF bundle (/kaggle/working/minimind-tpu-instruct)

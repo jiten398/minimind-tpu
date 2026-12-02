@@ -1,7 +1,9 @@
-# Kaggle TPU v5e-8 dependencies
-# Note: Kaggle TPU VMs already preinstall matching torch, torch_xla, and libtpu.
-# Install these without upgrading torch/torch_xla to avoid ABI mismatches:
-#   pip install --no-deps ... or pip install -r requirements-tpu.txt
+# Kaggle / Colab TPU dependencies
+# Note: Some TPU VMs (including Kaggle TPU v5e-8 and Google Colab TPUs) do NOT preinstall torch_xla.
+# If `import torch_xla` fails (and Internet is ON), install matching torch + torch_xla[tpu] first:
+#   pip install -q "torch==2.8.0" "torch_xla[tpu]==2.8.0" -f https://storage.googleapis.com/libtpu-releases/index.html
+# Then install these lightweight dependencies:
+#   pip install -q -r requirements-tpu.txt
 datasets>=3.6.0
 huggingface_hub>=0.25.0
 transformers>=4.57.6
