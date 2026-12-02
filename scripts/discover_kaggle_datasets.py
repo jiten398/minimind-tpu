@@ -124,6 +124,16 @@ def build_dpo_manifest(entries: list) -> dict:
     return build_stage_manifest([e for e in entries if e.get("has_dpo")])
 
 
+def _is_repo_mount(path: str) -> bool:
+    if os.path.exists(os.path.join(path, "trainer", "train_tpu.py")):
+        return True
+    for child in os.listdir(path):
+        sub = os.path.join(path, child)
+        if os.path.isdir(sub) and os.path.exists(os.path.join(sub, "trainer", "train_tpu.py")):
+            return True
+    return False
+
+
 def main():
     parser = argparse.ArgumentParser(description="Auto-scan Kaggle /kaggle/input datasets and emit balanced mix JSONs")
     parser.add_argument("--input_dir", type=str, default="/kaggle/input", help="Kaggle数据集挂载目录")
@@ -138,6 +148,9 @@ def main():
     for name in sorted(os.listdir(args.input_dir)):
         sub = os.path.join(args.input_dir, name)
         if os.path.isdir(sub):
+            if _is_repo_mount(sub):
+                print(f"Skipping attached repository directory: {sub}")
+                continue
             info = inspect_dataset_dir(sub)
             if info:
                 entries.append(info)

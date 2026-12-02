@@ -351,11 +351,13 @@ def iter_source_rows(source: Dict[str, Any], worker_id: int = 0, num_workers: in
                 yield from iter_local_file_rows(fpath)
         else:
             from datasets import load_dataset
+            load_kwargs = {"split": source.get("hf_split", "train"), "streaming": True}
+            if source.get("hf_data_dir"):
+                load_kwargs["data_dir"] = source["hf_data_dir"]
             ds = load_dataset(
                 path,
                 source.get("hf_config"),
-                split=source.get("hf_split", "train"),
-                streaming=True,
+                **load_kwargs,
             )
             for row in ds:
                 yield dict(row)
@@ -479,26 +481,45 @@ def mix_sources_weighted(
         active.append([s, it, w, bool(s.get("repeat", repeat_exhausted))])
 
     yielded = 0
-    while active:
-        weights = [entry[2] for entry in active]
-        idx = rng.choices(range(len(active)), weights=weights, k=1)[0]
-        src, it, weight, should_repeat = active[idx]
-        try:
-            sample = next(it)
-        except StopIteration:
-            if should_repeat:
-                new_it = iter_normalized_source(src, target_stage=target_stage, worker_id=worker_id, num_workers=num_workers)
-                try:
-                    sample = next(new_it)
-                    active[idx][1] = new_it
-                except StopIteration:
+    last_err = None
+    try:
+        while active:
+            weights = [entry[2] for entry in active]
+            idx = rng.choices(range(len(active)), weights=weights, k=1)[0]
+            src, it, weight, should_repeat = active[idx]
+            try:
+                sample = next(it)
+            except StopIteration:
+                if should_repeat:
+                    new_it = iter_normalized_source(src, target_stage=target_stage, worker_id=worker_id, num_workers=num_workers)
+                    try:
+                        sample = next(new_it)
+                        active[idx][1] = new_it
+                    except StopIteration:
+                        active.pop(idx)
+                        continue
+                    except Exception as exc:
+                        last_err = exc
+                        print(f"[Mix] Warning: skipping source '{src.get('name', src.get('path'))}' after error: {exc}", flush=True)
+                        active.pop(idx)
+                        continue
+                else:
                     active.pop(idx)
                     continue
-            else:
+            except Exception as exc:
+                last_err = exc
+                print(f"[Mix] Warning: skipping source '{src.get('name', src.get('path'))}' after error: {exc}", flush=True)
                 active.pop(idx)
                 continue
 
-        yield sample
-        yielded += 1
-        if max_samples > 0 and yielded >= max_samples:
-            break
+            yield sample
+            yielded += 1
+            if max_samples > 0 and yielded >= max_samples:
+                break
+    finally:
+        for _, it, _, _ in active:
+            if hasattr(it, "close"):
+                it.close()
+
+    if yielded == 0 and last_err is not None:
+        raise RuntimeError(f"All mix sources failed to yield samples. Last error: {last_err}") from last_err

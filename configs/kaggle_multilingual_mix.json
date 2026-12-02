@@ -23,8 +23,8 @@
       "repeat": true
     },
     {
-      "name": "hi_indiccorp",
-      "path": "ai4bharat/IndicCorpV2",
+      "name": "hi_fineweb2",
+      "path": "HuggingFaceFW/fineweb-2",
       "hf_config": "hin_Deva",
       "hf_split": "train",
       "text_field": "text",
@@ -43,8 +43,8 @@
       "repeat": true
     },
     {
-      "name": "or_indiccorp",
-      "path": "ai4bharat/IndicCorpV2",
+      "name": "or_fineweb2",
+      "path": "HuggingFaceFW/fineweb-2",
       "hf_config": "ory_Orya",
       "hf_split": "train",
       "text_field": "text",

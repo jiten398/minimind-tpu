@@ -115,7 +115,7 @@ This classifies each source by script/domain (`en`, `hi`, `or`, `code`, `science
 - `configs/discovered_dpo_mix.json` (when preference pairs are detected)
 
 Preconfigured streaming Hugging Face mixes are also included out of the box:
-- **Pretrain mix** ([configs/kaggle_multilingual_mix.json](./configs/kaggle_multilingual_mix.json)): `HuggingFaceFW/fineweb-edu`, `wikimedia/wikipedia` (`en`, `hi`, `or`), `ai4bharat/IndicCorpV2` (`hin_Deva`, `ory_Orya`), `Nan-Do/code-search-net-python`, `allenai/sciq`.
+- **Pretrain mix** ([configs/kaggle_multilingual_mix.json](./configs/kaggle_multilingual_mix.json)): `HuggingFaceFW/fineweb-edu`, `wikimedia/wikipedia` (`en`, `hi`, `or`), `HuggingFaceFW/fineweb-2` (`hin_Deva`, `ory_Orya`), `Nan-Do/code-search-net-python`, `allenai/sciq`.
 - **Instruct SFT mix** ([configs/kaggle_sft_mix.json](./configs/kaggle_sft_mix.json)): `dataset/identity_indu.jsonl`, `HuggingFaceTB/smoltalk`, `FreedomIntelligence/alpaca-gpt4-hindi`, `OdiaGenAI/Odia_Alpaca_instructions_52k`, `iamtarun/python_code_instructions_18k_alpaca`, `camel-ai/physics`, `allenai/sciq`.
 - **DPO preference mix** ([configs/kaggle_dpo_mix.json](./configs/kaggle_dpo_mix.json)): `dataset/identity_indu_dpo.jsonl`, `HuggingFaceH4/ultrafeedback_binarized` (`train_prefs`), `Intel/orca_dpo_pairs`.
 

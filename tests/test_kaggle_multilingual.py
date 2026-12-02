@@ -245,3 +245,28 @@ class TestKaggleMultiFormatSources(unittest.TestCase):
             lm_src = f.read()
         self.assertIn("You are Indu, a helpful and knowledgeable AI assistant developed by IndusNeural.", lm_src)
         self.assertNotIn("You are minimind,", lm_src)
+
+        # Verify pretrain mix uses FineWeb-2 Parquet instead of legacy IndicCorpV2 script
+        pre_mix = load_mix_manifest(os.path.join(ROOT_DIR, "configs", "kaggle_multilingual_mix.json"))
+        paths = [s["path"] for s in pre_mix["sources"]]
+        self.assertNotIn("ai4bharat/IndicCorpV2", paths)
+        self.assertIn("HuggingFaceFW/fineweb-2", paths)
+
+    def test_repo_mount_filter_and_mix_fallback(self):
+        from scripts.discover_kaggle_datasets import _is_repo_mount
+
+        self.assertTrue(_is_repo_mount(ROOT_DIR))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bad_file = os.path.join(tmpdir, "bad.json")
+            with open(bad_file, "w", encoding="utf-8") as f:
+                f.write("{invalid json")
+            good_file = os.path.join(tmpdir, "good.jsonl")
+            with open(good_file, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"text": "Healthy sample text for training."}) + "\n")
+            sources = [
+                {"name": "broken_src", "path": bad_file, "weight": 0.5, "repeat": True},
+                {"name": "good_src", "path": good_file, "weight": 0.5, "repeat": True},
+            ]
+            out = list(mix_sources_weighted(sources, target_stage="pretrain", seed=1, max_samples=3))
+            self.assertEqual(len(out), 3)
+            self.assertEqual(out[0]["_source"], "good_src")
