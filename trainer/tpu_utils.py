@@ -165,19 +165,46 @@ def wrap_model_fsdp_v2(model, mesh, num_devices: int, grad_checkpoint: str = "au
         transformer_auto_wrap_policy,
         transformer_layer_cls={MiniMindBlock},
     )
-    auto_wrapper_callable = None
-    if use_ckpt:
-        auto_wrapper_callable = lambda m, *args, **kwargs: FSDPv2(
-            checkpoint_module(m), *args, **kwargs
-        )
+    def _ckpt_wrapper(m, *args, **kwargs):
+        kw = dict(kwargs)
+        kw.setdefault("shard_output", _fsdp_shard_output)
+        return FSDPv2(checkpoint_module(m), *args, **kw)
+
+    auto_wrapper_callable = _ckpt_wrapper if use_ckpt else None
 
     wrapped = FSDPv2(
         model,
         mesh=mesh,
+        shard_output=_fsdp_shard_output,
         auto_wrap_policy=auto_wrap_policy,
         auto_wrapper_callable=auto_wrapper_callable,
     )
     return wrapped, True, use_ckpt
+
+
+def _mark_sharding_inplace(tensor, mesh, spec=None):
+    """Annotate tensor sharding in-place on XLA without leaking an XLAShardedTensor subclass."""
+    if mesh is None or not torch.is_tensor(tensor) or tensor.ndim < 1:
+        return tensor
+    # In PyTorch/XLA >= 2.8, passing an XLAShardedTensor subclass through autograd/attention ops
+    # can produce wrapper tensors missing `.global_tensor` when FSDPv2 later marks outputs.
+    if type(tensor).__name__ == "XLAShardedTensor" and not hasattr(tensor, "global_tensor"):
+        return tensor
+    base = tensor.global_tensor if hasattr(tensor, "global_tensor") else tensor
+    target_spec = spec if spec is not None else (("fsdp",) + (None,) * (base.ndim - 1))
+    import torch_xla.distributed.spmd as xs
+
+    xs.mark_sharding(base, mesh, target_spec)
+    return base
+
+
+def _fsdp_shard_output(output, mesh) -> None:
+    """Shard FSDPv2 forward outputs across `fsdp` for MiniMindBlock tuples and CausalLM ModelOutput."""
+    if mesh is None:
+        return
+    target = output.logits if hasattr(output, "logits") else (output[0] if isinstance(output, tuple) else output)
+    if torch.is_tensor(target) and target.ndim >= 2:
+        _mark_sharding_inplace(target, mesh)
 
 
 def wrap_dataloader_spmd(loader, device):
@@ -187,22 +214,23 @@ def wrap_dataloader_spmd(loader, device):
 
 
 def shard_batch(batch, mesh, num_devices: int):
-    """Apply ('fsdp', None) batch sharding across all 2D tensors in a training batch."""
+    """Apply ('fsdp', None) batch sharding in-place across 2D tensors without XLAShardedTensor wrappers."""
     if num_devices <= 1 or mesh is None:
         return batch
-    import torch_xla.distributed.spmd as xs
 
     if isinstance(batch, (tuple, list)):
         return type(batch)(
-            xs.mark_sharding(t, mesh, ("fsdp", None)) if torch.is_tensor(t) and t.ndim == 2 else t
+            _mark_sharding_inplace(t, mesh, ("fsdp", None)) if torch.is_tensor(t) and t.ndim == 2 else t
             for t in batch
         )
     if isinstance(batch, dict):
         return {
-            k: (xs.mark_sharding(v, mesh, ("fsdp", None)) if torch.is_tensor(v) and v.ndim == 2 else v)
+            k: (_mark_sharding_inplace(v, mesh, ("fsdp", None)) if torch.is_tensor(v) and v.ndim == 2 else v)
             for k, v in batch.items()
         }
-    return xs.mark_sharding(batch, mesh, ("fsdp", None))
+    if torch.is_tensor(batch) and batch.ndim >= 2:
+        return _mark_sharding_inplace(batch, mesh)
+    return batch
 
 
 def strip_wrapper_prefixes(state_dict: Dict[str, Any]) -> Dict[str, Any]:
