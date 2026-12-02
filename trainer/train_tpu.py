@@ -449,7 +449,7 @@ def main():
             if skip_batches > 0:
                 Logger(f"[TPU] Epoch [{epoch + 1}/{args.epochs}]: skipped {skip_batches} batches")
 
-        tpu_loader = wrap_dataloader_spmd(cpu_loader, device)
+        tpu_loader = wrap_dataloader_spmd(cpu_loader, device, mesh=mesh, num_devices=num_devices)
         batch_idx = skip_batches
 
         for batch in tpu_loader:

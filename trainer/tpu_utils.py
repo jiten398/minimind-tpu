@@ -51,14 +51,11 @@ def get_xla_device():
 
 
 def xla_sync() -> None:
-    """Trigger graph execution on XLA (torch_xla.sync or xm.mark_step fallback)."""
-    try:
-        import torch_xla
-        if hasattr(torch_xla, "sync"):
-            torch_xla.sync()
-            return
-    except Exception:
-        pass
+    """Trigger graph execution on XLA (`torch_xla.sync()` when available, else `xm.mark_step()`)."""
+    import torch_xla
+    if hasattr(torch_xla, "sync"):
+        torch_xla.sync()
+        return
     import torch_xla.core.xla_model as xm
     xm.mark_step()
 
@@ -105,6 +102,8 @@ def probe_pallas_flash_attention(config, device) -> str:
         return "sdpa"
     if config.head_dim % 128 != 0:
         return "sdpa"
+    q = None
+    out = None
     try:
         import jax  # noqa: F401
         from torch_xla.experimental.custom_kernel import flash_attention
@@ -112,12 +111,15 @@ def probe_pallas_flash_attention(config, device) -> str:
         out = flash_attention(q, q, q, causal=True, sm_scale=1.0 / (128 ** 0.5))
         xla_sync()
         wait_device_ops()
-        del q, out
         return "pallas_flash"
     except Exception as e:
         if is_tpu_master():
             print(f"[TPU] Pallas flash_attention unavailable ({e}); using XLA SDPA.", flush=True)
         return "sdpa"
+    finally:
+        # Release unsynced probe tensors immediately if flash_attention aborted before xla_sync().
+        q = None
+        out = None
 
 
 def set_model_attn_impl(model, attn_impl: str) -> None:
@@ -135,16 +137,20 @@ def wrap_model_fsdp_v2(model, mesh, num_devices: int, grad_checkpoint: str = "au
 
     device = get_xla_device()
     total_params = sum(p.numel() for p in model.parameters())
+    attn_impl = (
+        getattr(model.config, "tpu_attn_implementation", None)
+        or getattr(model.config, "_attn_implementation", "sdpa")
+    )
     if grad_checkpoint == "auto":
-        # 8-chip v5e-8 (128 GiB HBM) fits 1B comfortably without activation checkpointing for ~30% higher MFU.
-        use_ckpt = (num_devices == 1 and total_params > 300_000_000)
+        # Enable activation checkpointing for >300M models when single-chip OR when falling back
+        # from O(S)-memory Pallas FlashAttention to standard XLA SDPA on 16 GiB/chip TPU v5e.
+        use_ckpt = (total_params > 300_000_000) and (num_devices == 1 or attn_impl != "pallas_flash")
     else:
         use_ckpt = str(grad_checkpoint).lower() in ("1", "true", "yes", "on")
 
+    model = model.to(device)
     if model.config.tie_word_embeddings and hasattr(model, "tie_weights"):
         model.tie_weights()
-
-    model = model.to(device)
     if hasattr(model, "model") and hasattr(model.model, "reset_rope_buffers"):
         model.model.reset_rope_buffers(device=device)
 
@@ -153,6 +159,7 @@ def wrap_model_fsdp_v2(model, mesh, num_devices: int, grad_checkpoint: str = "au
             from torch_xla.distributed.fsdp import checkpoint_module
             for i, block in enumerate(model.model.layers):
                 model.model.layers[i] = checkpoint_module(block)
+        xla_sync()
         return model, False, use_ckpt
 
     from torch_xla.distributed.fsdp import checkpoint_module
@@ -179,6 +186,8 @@ def wrap_model_fsdp_v2(model, mesh, num_devices: int, grad_checkpoint: str = "au
         auto_wrap_policy=auto_wrap_policy,
         auto_wrapper_callable=auto_wrapper_callable,
     )
+    # Materialize parameter device transfers and FSDPv2 sharding before data loading / step 1.
+    xla_sync()
     return wrapped, True, use_ckpt
 
 
@@ -191,6 +200,16 @@ def _mark_sharding_inplace(tensor, mesh, spec=None):
     if type(tensor).__name__ == "XLAShardedTensor" and not hasattr(tensor, "global_tensor"):
         return tensor
     base = tensor.global_tensor if hasattr(tensor, "global_tensor") else tensor
+    try:
+        import torch_xla
+        if (
+            hasattr(torch_xla, "_XLAC")
+            and hasattr(torch_xla._XLAC, "_get_xla_sharding_spec")
+            and torch_xla._XLAC._get_xla_sharding_spec(base) != ""
+        ):
+            return base
+    except Exception:
+        pass
     target_spec = spec if spec is not None else (("fsdp",) + (None,) * (base.ndim - 1))
     import torch_xla.distributed.spmd as xs
 
@@ -207,9 +226,18 @@ def _fsdp_shard_output(output, mesh) -> None:
         _mark_sharding_inplace(target, mesh)
 
 
-def wrap_dataloader_spmd(loader, device):
-    """Wrap CPU DataLoader with PyTorch/XLA MpDeviceLoader for async host-to-device prefetch."""
+def wrap_dataloader_spmd(loader, device, mesh=None, num_devices: int = 1):
+    """Wrap CPU DataLoader with PyTorch/XLA MpDeviceLoader and SPMD input_sharding when multi-chip."""
     import torch_xla.distributed.parallel_loader as pl
+
+    input_sharding = None
+    if num_devices > 1 and mesh is not None:
+        import torch_xla.distributed.spmd as xs
+
+        if hasattr(xs, "ShardingSpec"):
+            input_sharding = xs.ShardingSpec(mesh, ("fsdp", None))
+    if input_sharding is not None:
+        return pl.MpDeviceLoader(loader, device, input_sharding=input_sharding)
     return pl.MpDeviceLoader(loader, device)
 
 

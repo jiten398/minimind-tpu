@@ -338,10 +338,11 @@ class MiniMindBlock(nn.Module):
         self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.mlp = FeedForward(config) if not config.use_moe else MOEFeedForward(config)
 
-    def forward(self, hidden_states, position_embeddings, past_key_value=None, use_cache=False, attention_mask=None, segment_ids=None):
+    def forward(self, hidden_states, position_embeddings, past_key_value=None, use_cache=False, attention_mask=None, segment_ids=None, rope_sin=None):
+        pos_emb = (position_embeddings, rope_sin) if rope_sin is not None else position_embeddings
         residual = hidden_states
         hidden_states, present_key_value = self.self_attn(
-            self.input_layernorm(hidden_states), position_embeddings,
+            self.input_layernorm(hidden_states), pos_emb,
             past_key_value, use_cache, attention_mask, segment_ids=segment_ids
         )
         hidden_states = hidden_states + residual
@@ -385,15 +386,19 @@ class MiniMindModel(nn.Module):
             position_embeddings = (self.freqs_cos[position_ids], self.freqs_sin[position_ids])
         else:
             position_embeddings = (self.freqs_cos[start_pos:start_pos + seq_length], self.freqs_sin[start_pos:start_pos + seq_length])
+        cos, sin = position_embeddings
         presents = []
         for layer, past_key_value in zip(self.layers, past_key_values):
+            # Pass top-level positional args (including separate cos/sin tensors) so activation
+            # checkpoint wrappers (torch_xla checkpoint_module) track every tensor and reject no kwargs.
             hidden_states, present = layer(
                 hidden_states,
-                position_embeddings,
-                past_key_value=past_key_value,
-                use_cache=use_cache,
-                attention_mask=attention_mask,
-                segment_ids=segment_ids,
+                cos,
+                past_key_value,
+                use_cache,
+                attention_mask,
+                segment_ids,
+                sin,
             )
             presents.append(present)
         hidden_states = self.norm(hidden_states)
