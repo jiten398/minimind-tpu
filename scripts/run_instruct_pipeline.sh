@@ -8,7 +8,6 @@ set -euo pipefail
 #   4) Preference Alignment DPO (configs/kaggle_dpo_mix.json) + export /kaggle/working/minimind-tpu-instruct
 
 export PJRT_DEVICE=TPU
-export XLA_USE_SPMD=1
 export TOKENIZERS_PARALLELISM=false
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

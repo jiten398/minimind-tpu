@@ -75,7 +75,7 @@ Enable **Accelerator: TPU VM v5e-8** and **Internet: ON** in Kaggle Session opti
 ```bash
 python -c "import torch, torch_xla" 2>/dev/null || (
   rm -rf /usr/local/lib/python*/dist-packages/~* && \
-  pip install -q --no-cache-dir "torch==2.8.0+cpu" "torch_xla[tpu]==2.8.0" \
+  pip install -q --no-cache-dir "torch==2.9.0+cpu" "torch_xla[tpu]==2.9.0" \
     --extra-index-url https://download.pytorch.org/whl/cpu \
     -f https://storage.googleapis.com/libtpu-releases/index.html
 )

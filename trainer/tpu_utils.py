@@ -20,11 +20,19 @@ def is_xla_available() -> bool:
 
 
 def setup_tpu_env(xla_cache_dir: Optional[str] = None, spmd: bool = True) -> None:
-    """Configure PJRT / SPMD env vars and optional persistent XLA compilation cache."""
+    """Configure PJRT / proxy env vars and optional persistent XLA compilation cache."""
     os.environ.setdefault("PJRT_DEVICE", "TPU")
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
-    if spmd:
-        os.environ.setdefault("XLA_USE_SPMD", "1")
+    no_proxy = os.environ.get("NO_PROXY", os.environ.get("no_proxy", ""))
+    hosts = [h.strip() for h in no_proxy.split(",") if h.strip()]
+    for req in ("localhost", "127.0.0.1", "metadata.google.internal", "169.254.169.254"):
+        if req not in hosts:
+            hosts.append(req)
+    joined_no_proxy = ",".join(hosts)
+    os.environ["NO_PROXY"] = joined_no_proxy
+    os.environ["no_proxy"] = joined_no_proxy
+    if not spmd:
+        os.environ.pop("XLA_USE_SPMD", None)
     if xla_cache_dir:
         os.makedirs(xla_cache_dir, exist_ok=True)
         os.environ.setdefault("XLA_PERSISTENT_CACHE_PATH", xla_cache_dir)
@@ -76,7 +84,8 @@ def create_spmd_mesh(tp_size: int = 1):
     import torch_xla.runtime as xr
     import torch_xla.distributed.spmd as xs
 
-    xr.use_spmd()
+    if os.environ.get("XLA_USE_SPMD") != "1":
+        xr.use_spmd()
     num_devices = xr.global_runtime_device_count()
     if tp_size < 1 or num_devices % tp_size != 0:
         raise ValueError(f"num_devices={num_devices} must be divisible by tp_size={tp_size}")

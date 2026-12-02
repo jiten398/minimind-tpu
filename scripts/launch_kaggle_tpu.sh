@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Kaggle TPU v5e-8 recommended environment settings
+# Kaggle TPU v5e-8 recommended environment settings (train_tpu.py enables SPMD via xr.use_spmd())
 export PJRT_DEVICE=TPU
-export XLA_USE_SPMD=1
 export TOKENIZERS_PARALLELISM=false
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
