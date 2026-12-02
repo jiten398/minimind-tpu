@@ -8,6 +8,7 @@ export TOKENIZERS_PARALLELISM=false
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${ROOT_DIR}/trainer"
+PYTHON_BIN="${PYTHON_BIN:-$(command -v python3 || command -v python)}"
 
 STAGE="${STAGE:-pretrain}"            # pretrain | sft | dpo
 PRESET="${PRESET:-1b-tpu}"           # 64m | 198m-moe | 1b-tpu
@@ -56,7 +57,7 @@ if [[ -n "${EXPORT_HF}" ]]; then
   EXTRA_ARGS+=(--export_hf "${EXPORT_HF}" --model_name "${MODEL_NAME}")
 fi
 
-python train_tpu.py \
+"${PYTHON_BIN}" train_tpu.py \
   --stage "${STAGE}" \
   --preset "${PRESET}" \
   --tokenizer_path "${TOKENIZER_PATH}" \

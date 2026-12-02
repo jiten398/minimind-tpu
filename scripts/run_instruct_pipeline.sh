@@ -12,6 +12,7 @@ export TOKENIZERS_PARALLELISM=false
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+PYTHON_BIN="${PYTHON_BIN:-$(command -v python3 || command -v python)}"
 
 PRESET="${PRESET:-1b-tpu}"
 WORK_DIR="${WORK_DIR:-/kaggle/working}"
@@ -28,7 +29,7 @@ PRETRAIN_TOKENS="${PRETRAIN_TOKENS:-20000000000}"
 
 if [[ -d "/kaggle/input" ]] && [[ -n "$(ls -A /kaggle/input 2>/dev/null || true)" ]]; then
   echo "[Instruct] Discovering /kaggle/input datasets..."
-  python "${ROOT_DIR}/scripts/discover_kaggle_datasets.py" --input_dir /kaggle/input --out_dir "${ROOT_DIR}/configs" || true
+  "${PYTHON_BIN}" "${ROOT_DIR}/scripts/discover_kaggle_datasets.py" --input_dir /kaggle/input --out_dir "${ROOT_DIR}/configs" || true
   if [[ -s "${ROOT_DIR}/configs/discovered_pretrain_mix.json" ]] && grep -q '"path"' "${ROOT_DIR}/configs/discovered_pretrain_mix.json"; then
     PRETRAIN_MIX="${ROOT_DIR}/configs/discovered_pretrain_mix.json"
   fi
@@ -42,7 +43,7 @@ fi
 
 if [[ ! -f "${TOKENIZER_DIR}/tokenizer.json" ]]; then
   echo "[Instruct] Training 32,000-vocab multilingual tokenizer -> ${TOKENIZER_DIR}"
-  python "${ROOT_DIR}/trainer/train_tokenizer.py" \
+  "${PYTHON_BIN}" "${ROOT_DIR}/trainer/train_tokenizer.py" \
     --mix_config "${PRETRAIN_MIX}" \
     --output_dir "${TOKENIZER_DIR}" \
     --vocab_size 32000 \
@@ -53,7 +54,7 @@ cd "${ROOT_DIR}/trainer"
 
 if [[ "${SKIP_PRETRAIN}" == "0" ]]; then
   echo "[Instruct] Stage 1/3: Pretraining ${PRESET} (${PRETRAIN_TOKENS} tokens)..."
-  python train_tpu.py \
+  "${PYTHON_BIN}" train_tpu.py \
     --stage pretrain \
     --preset "${PRESET}" \
     --tokenizer_path "${TOKENIZER_DIR}" \
@@ -73,7 +74,7 @@ if [[ "${SKIP_PRETRAIN}" == "0" ]]; then
 fi
 
 echo "[Instruct] Stage 2/3: Multilingual Instruction SFT (${SFT_STEPS} steps)..."
-python train_tpu.py \
+"${PYTHON_BIN}" train_tpu.py \
   --stage sft \
   --preset "${PRESET}" \
   --tokenizer_path "${TOKENIZER_DIR}" \
@@ -92,7 +93,7 @@ python train_tpu.py \
   --save_dir "${WORK_DIR}/out"
 
 echo "[Instruct] Stage 3/3: DPO Preference Alignment (${DPO_STEPS} steps) & HF Export -> ${EXPORT_DIR}..."
-python train_tpu.py \
+"${PYTHON_BIN}" train_tpu.py \
   --stage dpo \
   --preset "${PRESET}" \
   --tokenizer_path "${TOKENIZER_DIR}" \
