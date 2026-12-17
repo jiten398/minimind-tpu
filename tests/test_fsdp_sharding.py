@@ -1,7 +1,11 @@
 import ast
+import json
+import os
 from pathlib import Path
 import sys
+import tempfile
 import types
+from typing import Optional, Tuple
 import unittest
 from unittest import mock
 
@@ -207,3 +211,181 @@ class TestFSDPShardingHelpers(unittest.TestCase):
         self.assertEqual(calls[0][2], ("fsdp", None, None))
         self.assertIs(calls[1][0], hidden)
         self.assertEqual(calls[1][2], ("fsdp", None, None))
+
+
+def _make_checkpoint_test_env(metadata_keys, with_prime_fn=True):
+    """Compile `_prime_optimizer` and `load_spmd_checkpoint` with stubbed DCP/XLA modules."""
+    src = (REPO_ROOT / "trainer" / "tpu_utils.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    target_names = {"xla_sync", "wait_device_ops", "_prime_optimizer", "load_spmd_checkpoint"}
+    nodes = [
+        node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in target_names
+    ]
+    assert len(nodes) == len(target_names)
+
+    events = []
+
+    class FakeParam:
+        def __init__(self, requires_grad=True):
+            self.requires_grad = requires_grad
+            self.grad = None
+
+    class FakeModel:
+        def __init__(self):
+            self.loaded = None
+
+        def state_dict(self):
+            return {"w": "model_tensor"}
+
+        def load_state_dict(self, sd):
+            events.append(("model_load_state_dict", dict(sd)))
+            self.loaded = sd
+
+    class FakeOptimizer:
+        def __init__(self):
+            self.param_groups = [{"params": [FakeParam()]}]
+            self.state = {}
+            self.loaded = None
+
+        def state_dict(self):
+            return {"state": dict(self.state), "param_groups": list(self.param_groups)}
+
+        def step(self):
+            events.append(("optimizer_step",))
+            for idx, p in enumerate(self.param_groups[0]["params"]):
+                self.state[idx] = {"step": "1", "exp_avg": f"zero_{id(p)}"}
+
+        def zero_grad(self, set_to_none=False):
+            events.append(("zero_grad", set_to_none))
+            for p in self.param_groups[0]["params"]:
+                p.grad = None if set_to_none else "zero_grad"
+
+        def load_state_dict(self, sd):
+            events.append(("optimizer_load_state_dict", sd))
+            self.loaded = sd
+
+    class FakeReader:
+        def __init__(self, path):
+            self.path = path
+
+        def read_metadata(self):
+            events.append(("read_metadata", self.path))
+            return types.SimpleNamespace(state_dict_metadata={k: object() for k in metadata_keys})
+
+    def fake_dcp_load(state_dict, storage_reader, planner):
+        events.append(("dcp_load", set(state_dict.keys()), bool(state_dict.get("optimizer", {}).get("state"))))
+        if "optimizer" in state_dict and not state_dict["optimizer"]["state"]:
+            raise RuntimeError("Missing key in checkpoint state_dict: optimizer.")
+        state_dict["model"]["w"] = "restored_weight"
+        if "optimizer" in state_dict:
+            state_dict["optimizer"]["state"][0] = {"step": "3500", "exp_avg": "restored_exp_avg"}
+
+    def fake_prime(optimizer):
+        events.append(("xc_prime_optimizer",))
+        optimizer.step()
+
+    dcp_mod = types.ModuleType("torch.distributed.checkpoint")
+    dcp_mod.FileSystemReader = FakeReader
+    dcp_mod.load = fake_dcp_load
+    torch_dist_mod = types.ModuleType("torch.distributed")
+    torch_dist_mod.checkpoint = dcp_mod
+
+    xc_mod = types.ModuleType("torch_xla.experimental.distributed_checkpoint")
+    xc_mod.SPMDLoadPlanner = lambda: "spmd_load_planner"
+    if with_prime_fn:
+        xc_mod.prime_optimizer = fake_prime
+    exp_mod = types.ModuleType("torch_xla.experimental")
+    exp_mod.distributed_checkpoint = xc_mod
+
+    xm_mod = types.ModuleType("torch_xla.core.xla_model")
+    xm_mod.wait_device_ops = lambda: events.append(("wait_device_ops",))
+    xm_mod.mark_step = lambda: events.append(("mark_step",))
+    core_mod = types.ModuleType("torch_xla.core")
+    core_mod.xla_model = xm_mod
+
+    xla_mod = types.ModuleType("torch_xla")
+    xla_mod.core = core_mod
+    xla_mod.experimental = exp_mod
+    xla_mod.sync = lambda: events.append(("xla_sync",))
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.zeros_like = lambda p: ("zeros_like", p)
+    fake_torch.distributed = torch_dist_mod
+
+    ns = {"json": json, "os": os, "Optional": Optional, "Tuple": Tuple, "torch": fake_torch}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), "<tpu_ckpt>", "exec"), ns)
+    stub_modules = {
+        "torch": fake_torch,
+        "torch.distributed": torch_dist_mod,
+        "torch.distributed.checkpoint": dcp_mod,
+        "torch_xla": xla_mod,
+        "torch_xla.core": core_mod,
+        "torch_xla.core.xla_model": xm_mod,
+        "torch_xla.experimental": exp_mod,
+        "torch_xla.experimental.distributed_checkpoint": xc_mod,
+    }
+    return ns, events, stub_modules, FakeModel, FakeOptimizer
+
+
+class TestDCPCheckpointResume(unittest.TestCase):
+    def test_load_spmd_checkpoint_primes_optimizer_before_dcp_load(self):
+        ns, events, stub_modules, FakeModel, FakeOptimizer = _make_checkpoint_test_env(
+            metadata_keys=("model.w", "optimizer.state.0.exp_avg", "optimizer.param_groups"),
+            with_prime_fn=True,
+        )
+        load_spmd = ns["load_spmd_checkpoint"]
+        model, opt = FakeModel(), FakeOptimizer()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with open(os.path.join(tmpdir, "latest.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "latest_dir": "step_00003500",
+                        "epoch": 0,
+                        "step": 3500,
+                        "batch_in_epoch": 14000,
+                        "tokens_seen": 917504000,
+                        "format": "dcp",
+                    },
+                    f,
+                )
+            with mock.patch.dict(sys.modules, stub_modules):
+                res = load_spmd(tmpdir, model, opt, use_dcp=True)
+
+        self.assertEqual(res, (0, 3500, 14000, 917504000, None))
+        self.assertEqual(model.loaded, {"w": "restored_weight"})
+        self.assertEqual(opt.loaded["state"][0]["step"], "3500")
+        event_names = [e[0] for e in events]
+        self.assertLess(event_names.index("xc_prime_optimizer"), event_names.index("dcp_load"))
+        self.assertIn(("zero_grad", True), events)
+        self.assertIn(("dcp_load", {"model", "optimizer"}, True), events)
+
+    def test_load_spmd_checkpoint_fallback_prime_and_model_only_dcp(self):
+        # Fallback path when torch_xla lacks xc.prime_optimizer
+        ns, events, stub_modules, FakeModel, FakeOptimizer = _make_checkpoint_test_env(
+            metadata_keys=("model.w", "optimizer.state.0.exp_avg"),
+            with_prime_fn=False,
+        )
+        model, opt = FakeModel(), FakeOptimizer()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with open(os.path.join(tmpdir, "latest.json"), "w", encoding="utf-8") as f:
+                json.dump({"latest_dir": "step_00000500", "step": 500, "format": "dcp"}, f)
+            with mock.patch.dict(sys.modules, stub_modules):
+                ns["load_spmd_checkpoint"](tmpdir, model, opt, use_dcp=True)
+        self.assertIn(("optimizer_step",), events)
+        self.assertIn(("dcp_load", {"model", "optimizer"}, True), events)
+
+        # Model-only DCP checkpoint should skip priming and omit "optimizer" from state_dict
+        ns2, events2, stub_modules2, FakeModel2, FakeOptimizer2 = _make_checkpoint_test_env(
+            metadata_keys=("model.w",),
+            with_prime_fn=True,
+        )
+        model2, opt2 = FakeModel2(), FakeOptimizer2()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with open(os.path.join(tmpdir, "latest.json"), "w", encoding="utf-8") as f:
+                json.dump({"latest_dir": "step_00000500", "step": 500, "format": "dcp"}, f)
+            with mock.patch.dict(sys.modules, stub_modules2):
+                ns2["load_spmd_checkpoint"](tmpdir, model2, opt2, use_dcp=True)
+        self.assertNotIn(("xc_prime_optimizer",), events2)
+        self.assertIn(("dcp_load", {"model"}, False), events2)
+        self.assertIsNone(opt2.loaded)

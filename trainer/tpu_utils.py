@@ -355,6 +355,39 @@ def save_spmd_checkpoint(
     return step_dir
 
 
+def _prime_optimizer(optimizer) -> None:
+    """Materialize lazy optimizer state tensors before in-place SPMD DCP load."""
+    if optimizer is None or getattr(optimizer, "state", None):
+        return
+    import inspect
+    import torch_xla.experimental.distributed_checkpoint as xc
+
+    prime_fn = getattr(xc, "prime_optimizer", None)
+    if prime_fn is not None:
+        try:
+            n_req = sum(
+                1
+                for p in inspect.signature(prime_fn).parameters.values()
+                if p.default is inspect.Parameter.empty
+                and p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            )
+        except (TypeError, ValueError):
+            n_req = 1
+        if n_req == 1:
+            prime_fn(optimizer)
+            optimizer.zero_grad(set_to_none=True)
+            xla_sync()
+            return
+
+    for group in optimizer.param_groups:
+        for p in group["params"]:
+            if getattr(p, "requires_grad", False) and p.grad is None:
+                p.grad = torch.zeros_like(p)
+    optimizer.step()
+    optimizer.zero_grad(set_to_none=True)
+    xla_sync()
+
+
 def load_spmd_checkpoint(ckpt_root: str, model, optimizer, use_dcp: bool = True) -> Tuple[int, int, int, int, Optional[str]]:
     """Restore latest SPMD/torch checkpoint if present. Returns (epoch, step, batch_in_epoch, tokens_seen, wandb_id)."""
     latest_path = os.path.join(ckpt_root, "latest.json")
@@ -370,14 +403,25 @@ def load_spmd_checkpoint(ckpt_root: str, model, optimizer, use_dcp: bool = True)
         import torch.distributed.checkpoint as dist_cp
         import torch_xla.experimental.distributed_checkpoint as xc
 
-        state_dict = {"model": model.state_dict(), "optimizer": optimizer.state_dict()}
+        dcp_dir = os.path.join(step_dir, "dcp")
+        meta = dist_cp.FileSystemReader(dcp_dir).read_metadata()
+        has_saved_optim = optimizer is not None and any(
+            k == "optimizer" or k.startswith("optimizer.") for k in meta.state_dict_metadata
+        )
+        if has_saved_optim:
+            _prime_optimizer(optimizer)
+            state_dict = {"model": model.state_dict(), "optimizer": optimizer.state_dict()}
+        else:
+            state_dict = {"model": model.state_dict()}
+
         dist_cp.load(
             state_dict=state_dict,
-            storage_reader=dist_cp.FileSystemReader(os.path.join(step_dir, "dcp")),
+            storage_reader=dist_cp.FileSystemReader(dcp_dir),
             planner=xc.SPMDLoadPlanner(),
         )
         model.load_state_dict(state_dict["model"])
-        optimizer.load_state_dict(state_dict["optimizer"])
+        if has_saved_optim:
+            optimizer.load_state_dict(state_dict["optimizer"])
     else:
         ckpt = torch.load(os.path.join(step_dir, "checkpoint.pt"), map_location="cpu")
         model.load_state_dict(ckpt["model"], strict=False)
